@@ -17,8 +17,8 @@ public final class Segmenter {
         var start: Int64
         var ctx: FocusCtx
         var idle: [(Int64, Int64?)]
-        /// Distinct titles, kept as in-memory hashes and bounded (a terminal can retitle itself forever).
-        var titles: Set<Int>
+        /// Distinct titles, kept as deterministic FNV-1a hashes and bounded (a terminal can retitle itself forever).
+        var titles: Set<String>
         var titlesCapped = false
         var input: InputCounts?
 
@@ -29,8 +29,9 @@ public final class Segmenter {
 
         mutating func addTitle(_ t: String?) {
             guard let t else { return }
-            if titles.count < Segmenter.maxTitles { titles.insert(t.hashValue) }
-            else if !titles.contains(t.hashValue) { titlesCapped = true }
+            let h = TextCap.hash(t)
+            if titles.count < Segmenter.maxTitles { titles.insert(h) }
+            else if !titles.contains(h) { titlesCapped = true }
         }
     }
 

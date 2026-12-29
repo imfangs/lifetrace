@@ -17,6 +17,7 @@ lifetrace \(lifetraceVersion) — a local record of how you use this Mac (no scr
   lifetrace schema [--json]                the act.v1 data format
   lifetrace pause [--minutes N] | resume   pause / resume recording
   lifetrace reindex                        rebuild the SQLite index from the JSONL log
+  lifetrace prune [--days N] [--dry-run] [--vacuum] [--json]   delete JSONL files older than N days and clean index
 
 Dates and times use one fixed UTC offset: $LIFETRACE_UTC_OFFSET, config "utc_offset" (e.g. "+08:00"),
 else this Mac's offset when the command starts.
@@ -38,7 +39,7 @@ var positional: [String] {
     var res: [String] = []; var skip = false
     for a in args {
         if skip { skip = false; continue }
-        if a.hasPrefix("--") { skip = !["--raw", "--week", "--sources"].contains(a); continue }
+        if a.hasPrefix("--") { skip = !["--raw", "--week", "--sources", "--dry-run", "--vacuum"].contains(a); continue }
         res.append(a)
     }
     return res
@@ -127,7 +128,7 @@ case "status":
         if pid != nil {
             print(st?["ax"]?.bool == true ? "Permission: Accessibility granted -> window/title/document level" : "Permission: Accessibility not granted or turned off -> app level only (System Settings > Privacy & Security > Accessibility: turn on lifetrace)")
             if cfg.inputCounts {
-                print(st?["input"]?.bool == true ? "Input counts: on (counts of keys/clicks/scrolls/copy/paste only)" : "Input counts: unavailable (event listening denied; allow lifetrace in Accessibility or Input Monitoring, then restart it)")
+                print(st?["input"]?.bool == true ? "Input counts: on (counts of keys/clicks/scrolls/copy/paste only)" : "Input counts: unavailable (event listening denied; allow lifetrace in Accessibility or Input Monitoring — hot-reloads on next app switch, or restart)")
             }
         }
         if let w = st?["write_errors"]?.int, w > 0 { print("Write errors: \(w) (\(st?["last_write_error"]?.str ?? "?")); check free disk space") }
@@ -294,6 +295,67 @@ case "reindex":
     guard let idx = try? Index(paths) else { die("cannot open index") }
     guard let n = idx.reindex() else { die("index busy or not writable; nothing changed, try again") }
     out(.o([("v", .s(schemaVersion)), ("query", .s("reindex")), ("events", .i(Int64(n)))])) { print("Rebuilt the index from JSONL: \(n) events") }
+
+case "prune":
+    var daysOpt: Int?
+    var dry = false, wantVacuum = false
+    var i = 0
+    while i < args.count {
+        switch args[i] {
+        case "--days":
+            guard i + 1 < args.count else { die("missing value for --days") }
+            guard let v = Int(args[i + 1]), (1...Config.maxRetentionDays).contains(v) else {
+                die("invalid --days value '\(args[i + 1])'; expected integer 1..\(Config.maxRetentionDays)")
+            }
+            daysOpt = v; i += 2
+        case "--dry-run": dry = true; i += 1
+        case "--vacuum": wantVacuum = true; i += 1
+        default: die("unknown prune argument '\(args[i])'; usage: lifetrace prune [--days N] [--dry-run] [--vacuum] [--json]")
+        }
+    }
+    let days = daysOpt ?? cfg.retentionDays
+    guard (1...Config.maxRetentionDays).contains(days) else {
+        die("usage: lifetrace prune --days N [--dry-run] [--vacuum] [--json] (or set retention_days 1..\(Config.maxRetentionDays) in config)")
+    }
+    let res = paths.prune(keepDays: days, dryRun: dry)
+    var indexCleaned = dry
+    var vacuumed = false
+    var indexError: String?
+    if !dry {
+        if let idx = try? Index(paths) {
+            if idx.catchUp() != nil {
+                indexCleaned = true
+                if wantVacuum {
+                    vacuumed = idx.vacuum()
+                    if !vacuumed { indexError = "index VACUUM failed" }
+                }
+            } else {
+                indexError = "index busy or not writable during catchUp"
+            }
+        } else {
+            indexError = "cannot open index at \(paths.index)"
+        }
+    }
+    let ok = res.failed.isEmpty && (dry || (indexCleaned && (!wantVacuum || vacuumed)))
+    var kv: [(String, J)] = [
+        ("v", .s(schemaVersion)), ("query", .s("prune")), ("ok", .b(ok)), ("days", .i(Int64(days))),
+        ("cutoff", .s(res.cutoffDay)), ("dry_run", .b(dry)),
+        ("removed_files", .i(Int64(res.files.count))), ("freed_bytes", .i(res.bytes)),
+        ("index_cleaned", .b(indexCleaned)), ("vacuumed", .b(vacuumed)),
+        ("files", .a(res.files.map { .s($0) })),
+        ("protected_files", .a(res.protected.map { .s($0) })),
+        ("failed_files", .a(res.failed.map { .s($0) })),
+    ]
+    if let indexError { kv.append(("error", .s(indexError))) }
+    out(.o(kv)) {
+        let action = dry ? "Would remove" : "Removed"
+        print("\(action) \(res.files.count) files older than \(res.cutoffDay) (\(res.bytes) bytes)\(vacuumed ? ", vacuumed index" : "")")
+        for f in res.files { print("  \(f)") }
+        if !res.protected.isEmpty { print("Protected (active run): \(res.protected.joined(separator: ", "))") }
+        if !res.failed.isEmpty { print("Failed: \(res.failed.joined(separator: "; "))") }
+        if let indexError { print("Index error: \(indexError)") }
+    }
+    if !ok { exit(1) }
 
 case "_probe-content":
     // Developer aid: one layer-5 read of an app's focused window, printed (nothing is written).

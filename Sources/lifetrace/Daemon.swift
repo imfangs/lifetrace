@@ -9,7 +9,8 @@ func _AXUIElementGetWindow(_ element: AXUIElement, _ id: UnsafeMutablePointer<CG
 let browserBundles: Set<String> = [
     "com.google.Chrome", "com.google.Chrome.beta", "com.google.Chrome.canary", "com.apple.Safari",
     "com.apple.SafariTechnologyPreview", "company.thebrowser.Browser", "company.thebrowser.dia",
-    "com.microsoft.edgemac", "com.brave.Browser",
+    "com.microsoft.edgemac", "com.brave.Browser", "com.citrolabs.ego.lite",
+    "org.mozilla.firefox", "app.zen-browser.zen", "com.vivaldi.Vivaldi", "com.operasoftware.Opera",
 ]
 
 func axCopy(_ e: AXUIElement, _ attr: String) -> AnyObject? {
@@ -63,12 +64,14 @@ final class Daemon {
 
     // Layer 4: input counts (listen-only event tap; counts only).
     var tap: CFMachPort?
+    var tapSource: CFRunLoopSource?
+    var inputListenAccess = false
     var segInput = InputCounts()        // since the last event fed to the segmenter
     var minuteInput = InputCounts()     // since the last activity.minute
     var minuteStartMs: Int64 = 0
     var minuteTimer: DispatchSourceTimer?
     var pbCount = 0
-    var inputOK: Bool { tap != nil }
+    var inputOK: Bool { tap != nil && (axOK || inputListenAccess) }
 
     lazy var content = ContentReader(self)
 
@@ -113,6 +116,7 @@ final class Daemon {
         append(Log.recovery(paths, glanceS: cfg.glanceS))
 
         axTrusted = AXIsProcessTrusted()
+        inputListenAccess = CGPreflightListenEventAccess()
         AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), 0.25)
         startTap()
         emit("recorder.start", [("pid", .i(Int64(getpid()))), ("version", .s(lifetraceVersion)), ("ax", .b(axOK)),
@@ -155,6 +159,7 @@ final class Daemon {
     func registerNotifications() {
         let ws = NSWorkspace.shared.notificationCenter
         ws.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { [unowned self] n in
+            if self.cfg.inputCounts && (!self.inputOK || CGPreflightListenEventAccess() != self.inputListenAccess) { self.recheckPermission() }
             guard let app = n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
             if !self.away { self.announce(app, reason: "activate") }
         }
@@ -203,13 +208,32 @@ final class Daemon {
 
     func recheckPermission() {
         let t = AXIsProcessTrusted()
-        guard t != axTrusted else { return }
-        axTrusted = t
-        if !axOK { dropObserver() }
-        if !inputOK { startTap(); if inputOK && away { CGEvent.tapEnable(tap: tap!, enable: false) } }
-        emit("recorder.perm", [("ax", .b(axOK)), ("ax_trusted", .b(axTrusted))])
+        let listen = CGPreflightListenEventAccess()
+        let axChanged = t != axTrusted
+        let listenChanged = listen != inputListenAccess
+        let wasInputOK = inputOK
+        if axChanged {
+            axTrusted = t
+            if !axOK { dropObserver() }
+        }
+        if listenChanged { inputListenAccess = listen }
+        if cfg.inputCounts && (axChanged || listenChanged || !inputOK) {
+            if axOK || inputListenAccess {
+                // Rebuild the tap whenever trust changes so previously stripped keyboard bits are restored.
+                if axChanged || listenChanged || tap == nil {
+                    stopTap()
+                    startTap()
+                    if let tap, away { CGEvent.tapEnable(tap: tap, enable: false) }
+                }
+            } else {
+                stopTap()
+            }
+        }
+        let inputChanged = inputOK != wasInputOK
+        guard axChanged || listenChanged || inputChanged else { return }
+        emit("recorder.perm", [("ax", .b(axOK)), ("ax_trusted", .b(axTrusted)), ("input", .b(inputOK))])
         writeState()
-        if !away { announceFront(reason: "perm") }
+        if axChanged && !away { announceFront(reason: "perm") }
     }
 
     // MARK: presence
@@ -496,15 +520,21 @@ final class Daemon {
     // record is written. A one-shot timer at the next minute boundary is armed by the first input of
     // a minute, so idle minutes cost nothing and produce no record. The tap is disabled while away.
 
+    func stopTap() {
+        if let src = tapSource { CFRunLoopRemoveSource(CFRunLoopGetMain(), src, .commonModes); tapSource = nil }
+        if let t = tap { CGEvent.tapEnable(tap: t, enable: false); CFMachPortInvalidate(t); tap = nil }
+    }
+
     func startTap() {
-        guard cfg.inputCounts, tap == nil else { return }
+        guard cfg.inputCounts, tap == nil, (axOK || inputListenAccess) else { return }
         let types: [CGEventType] = [.keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown, .scrollWheel]
         let mask = types.reduce(CGEventMask(0)) { $0 | (1 << CGEventMask($1.rawValue)) }
         guard let t = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .tailAppendEventTap, options: .listenOnly,
                                         eventsOfInterest: mask, callback: tapCallback,
-                                        userInfo: Unmanaged.passUnretained(self).toOpaque()) else { return }
-        CFRunLoopAddSource(CFRunLoopGetMain(), CFMachPortCreateRunLoopSource(nil, t, 0), .commonModes)
-        tap = t
+                                        userInfo: Unmanaged.passUnretained(self).toOpaque()),
+              let src = CFMachPortCreateRunLoopSource(nil, t, 0) else { return }
+        CFRunLoopAddSource(CFRunLoopGetMain(), src, .commonModes)
+        tap = t; tapSource = src
         pbCount = NSPasteboard.general.changeCount
     }
 

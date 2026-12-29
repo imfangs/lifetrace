@@ -622,4 +622,200 @@ final class ReviewFixTests: PinnedZoneCase {
         XCTAssertEqual(Zone.day(segs[0].ts), "2026-11-01")
         XCTAssertEqual(segs[0].str("end"), "2026-11-02T00:00:00.000+08:00")
     }
+
+    func testPruneAndIndexRemovesDeletedFiles() throws {
+        let j = Journal(paths)
+        let d1 = Zone.dayStart("2026-11-01")! + 3_600_000
+        let d2 = Zone.dayStart("2026-11-02")! + 3_600_000
+        let d3 = Zone.dayStart("2026-11-03")! + 3_600_000
+        for (ts, appName, segId, tok) in [(d1, "OldApp", "s1", "oldtoken"), (d2, "MidApp", "s2", "midtoken"), (d3, "NewApp", "s3", "newtoken")] {
+            j.append(Event(ts: ts, type: "focus.app", [("app", .s(appName)), ("bundle", .s(appName)), ("seg", .s(segId))]))
+            j.append(Event(ts: ts + 1000, type: "content.snapshot", [("app", .s(appName)), ("seg", .s(segId)), ("text", .s(tok))]))
+            j.append(Event(ts: ts + 5000, type: "segment.end", [("seg", .s(segId)), ("part", .i(1)),
+                ("start", .s(Zone.iso(ts))), ("end", .s(Zone.iso(ts + 5000))),
+                ("dur_s", .d(5)), ("active_s", .d(5)), ("idle_s", .d(0)), ("glance", .b(false)), ("reason", .s("switch")),
+                ("app", .s(appName)), ("bundle", .s(appName))]))
+        }
+        let srcDir = paths.sources + "/browser"
+        try FileManager.default.createDirectory(atPath: srcDir, withIntermediateDirectories: true)
+        try "{}\n".write(toFile: srcDir + "/.state.json", atomically: true, encoding: .utf8)
+        for (day, ts, id, title) in [("2026-11-01", d1, "b1", "oldsite"), ("2026-11-03", d3, "b3", "newsite")] {
+            let line = Event(ts: ts, type: "source.browser.visit", [("source", .s("browser")), ("id", .s(id)), ("title", .s(title))]).line() + "\n"
+            try line.write(toFile: srcDir + "/\(day).jsonl", atomically: true, encoding: .utf8)
+        }
+        let idx = try Index(paths)
+        XCTAssertNotNil(idx.catchUp())
+        XCTAssertEqual(idx.search("oldtoken").count, 1)
+        XCTAssertEqual(idx.search("oldsite").count, 1)
+
+        // dryRun removes nothing
+        let dry = paths.prune(keepDays: 1, today: "2026-11-03", dryRun: true)
+        XCTAssertEqual(dry.cutoffDay, "2026-11-03")
+        XCTAssertEqual(dry.files.sorted(), ["2026-11-01.jsonl", "2026-11-02.jsonl", "sources/browser/2026-11-01.jsonl"])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: paths.dayFile("2026-11-01")))
+
+        // real prune removes old day files, preserves .state.json, and catchUp cleans all tables to match full reindex
+        let real = paths.prune(keepDays: 1, today: "2026-11-03", dryRun: false)
+        XCTAssertEqual(real.files.count, 3)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: srcDir + "/.state.json"))
+        XCTAssertNotNil(idx.catchUp())
+        XCTAssertTrue(idx.search("oldtoken").isEmpty)
+        XCTAssertTrue(idx.search("oldsite").isEmpty)
+        XCTAssertEqual(idx.search("newtoken").count, 1)
+        XCTAssertEqual(idx.search("newsite").count, 1)
+        XCTAssertEqual(idx.segments(from: d1 - 1000, to: d3 + 10_000).map(\.seg), ["s3"])
+        let afterCatchUp = idx.fingerprint()
+        XCTAssertNotNil(idx.reindex())
+        XCTAssertEqual(afterCatchUp, idx.fingerprint())
+        XCTAssertTrue(idx.vacuum())
+    }
+
+    func testContentExcludeBundlesExtraPreservesDefaults() throws {
+        let cfgPath = paths.home + "/cfg.json"
+        paths.ensure()
+        try #"{"content_exclude_bundles_extra":["com.example.chat.*","com.secret.app"],"retention_days":90}"#.write(toFile: cfgPath, atomically: true, encoding: .utf8)
+        let c = Config.load(cfgPath)
+        XCTAssertEqual(c.retentionDays, 90)
+        XCTAssertTrue(c.contentExcluded("com.1password.mac"))
+        XCTAssertTrue(c.contentExcluded("com.alipay.wallet"))
+        XCTAssertTrue(c.contentExcluded("com.example.chat.main"))
+        XCTAssertTrue(c.contentExcluded("com.secret.app"))
+        XCTAssertFalse(c.contentExcluded("com.apple.Terminal"))
+    }
+
+    func testStreamingReadNewHandlesLargeChunkBoundary() throws {
+        paths.ensure()
+        let dayPath = paths.dayFile("2026-11-01")
+        let payload = String(repeating: "x", count: 1000)
+        var lines: [String] = []
+        for i in 0..<80 {
+            lines.append(Event(ts: at(Double(i)), type: "content.snapshot",
+                               [("app", .s("BigApp")), ("seg", .s("s1")), ("text", .s("tok\(i)_\(payload)"))]).line())
+        }
+        let partial = Event(ts: at(99), type: "content.snapshot",
+                            [("app", .s("BigApp")), ("seg", .s("s1")), ("text", .s("final_unterminated"))]).line()
+        let raw = lines.joined(separator: "\n") + "\n" + partial
+        XCTAssertGreaterThan(raw.utf8.count, 1 << 16)
+        try raw.write(toFile: dayPath, atomically: true, encoding: .utf8)
+
+        let idx = try Index(paths)
+        XCTAssertEqual(idx.catchUp(), 80)
+        XCTAssertEqual(idx.search("tok79_").count, 1)
+        XCTAssertTrue(idx.search("final_unterminated").isEmpty)
+
+        // Complete the trailing line and ensure incremental catchUp picks up only that line
+        let fh = try FileHandle(forUpdating: URL(fileURLWithPath: dayPath))
+        try fh.seekToEnd()
+        try fh.write(contentsOf: Data([10]))
+        try fh.close()
+        XCTAssertEqual(idx.catchUp(), 1)
+        XCTAssertEqual(idx.search("final_unterminated").count, 1)
+    }
+
+    func testBackfillURLsCanonicalBrowserAliases() {
+        let seg = Seg(Event(ts: at(60), type: "segment.end", [
+            ("seg", .s("s1")), ("part", .i(1)), ("start", .s(Zone.iso(at(0)))), ("end", .s(Zone.iso(at(60)))),
+            ("dur_s", .d(60)), ("active_s", .d(60)), ("idle_s", .d(0)), ("glance", .b(false)), ("reason", .s("switch")),
+            ("app", .s("ego lite")), ("bundle", .s("com.citrolabs.ego.lite")), ("title", .s("GitHub - lifetrace")),
+        ]))
+        let visit = Event(ts: at(10), type: "source.browser.visit", [
+            ("source", .s("browser")), ("id", .s("v1")), ("browser", .s("Citro Labs")),
+            ("url", .s("https://github.com/imfangs/lifetrace")), ("title", .s("GitHub - lifetrace")),
+        ])
+        let filled = Query.backfillURLs([seg], sources: [visit])
+        XCTAssertEqual(filled[0].url, "https://github.com/imfangs/lifetrace")
+        XCTAssertEqual(filled[0].urlSrc, "history")
+        XCTAssertEqual(filled[0].host, "github.com")
+
+        // Separate browser channels (Chrome vs Chrome Beta) must not bleed URLs into each other.
+        let betaSeg = Seg(Event(ts: at(60), type: "segment.end", [
+            ("seg", .s("s2")), ("part", .i(1)), ("start", .s(Zone.iso(at(0)))), ("end", .s(Zone.iso(at(60)))),
+            ("dur_s", .d(60)), ("active_s", .d(60)), ("idle_s", .d(0)), ("glance", .b(false)), ("reason", .s("switch")),
+            ("app", .s("Google Chrome Beta")), ("bundle", .s("com.google.Chrome.beta")), ("title", .s("Same Title")),
+        ]))
+        let stableVisit = Event(ts: at(10), type: "source.browser.visit", [
+            ("source", .s("browser")), ("id", .s("v2")), ("browser", .s("Google Chrome")),
+            ("url", .s("https://stable.example.com")), ("title", .s("Same Title")),
+        ])
+        XCTAssertNil(Query.backfillURLs([betaSeg], sources: [stableVisit])[0].url)
+    }
+
+    func testPruneSafetyGuards() throws {
+        paths.ensure()
+        let fm = FileManager.default
+        let d1 = Zone.dayStart("2026-11-01")! + 1000
+        let d3 = Zone.dayStart("2026-11-03")! + 1000
+        // Invalid calendar date and directory named like a day file must never be removed.
+        try "{}\n".write(toFile: paths.events + "/2025-02-31.jsonl", atomically: true, encoding: .utf8)
+        try fm.createDirectory(atPath: paths.events + "/2026-10-01.jsonl", withIntermediateDirectories: true)
+        try "keep".write(toFile: paths.events + "/2026-10-01.jsonl/nested.txt", atomically: true, encoding: .utf8)
+        // Symlinked source dir pointing outside must never be followed.
+        let externalDir = paths.home + "/external-archive"
+        try fm.createDirectory(atPath: externalDir, withIntermediateDirectories: true)
+        try "precious\n".write(toFile: externalDir + "/2020-01-01.jsonl", atomically: true, encoding: .utf8)
+        try fm.createDirectory(atPath: paths.sources, withIntermediateDirectories: true)
+        try fm.createSymbolicLink(atPath: paths.sources + "/linked", withDestinationPath: externalDir)
+        // Active open run starting on 2026-11-01 must be protected from pruning.
+        let j = Journal(paths)
+        j.append(Event(ts: d1, type: "recorder.start"))
+        j.append(Event(ts: d1 + 1000, type: "focus.app", [("app", .s("Xcode")), ("bundle", .s("com.apple.dt.Xcode")), ("seg", .s("sopen"))]))
+        j.append(Event(ts: d3, type: "activity.minute", [("keys", .i(5))]))
+        // Locked source dir reports failure instead of racing.
+        let lockedSrc = paths.sources + "/shell"
+        try fm.createDirectory(atPath: lockedSrc, withIntermediateDirectories: true)
+        try "{}\n".write(toFile: lockedSrc + "/2026-10-10.jsonl", atomically: true, encoding: .utf8)
+        let lockFD = open(lockedSrc + "/.run.lock", O_CREAT | O_RDWR, 0o600)
+        XCTAssertGreaterThanOrEqual(lockFD, 0)
+        XCTAssertEqual(flock(lockFD, LOCK_EX | LOCK_NB), 0)
+        defer { flock(lockFD, LOCK_UN); close(lockFD) }
+
+        // Huge keepDays must never wrap or delete modern files.
+        let huge = paths.prune(keepDays: 400_000, today: "2026-11-03", dryRun: false)
+        XCTAssertTrue(huge.files.isEmpty)
+
+        let res = paths.prune(keepDays: 1, today: "2026-11-03", dryRun: false)
+        XCTAssertTrue(fm.fileExists(atPath: paths.events + "/2025-02-31.jsonl"))
+        XCTAssertTrue(fm.fileExists(atPath: paths.events + "/2026-10-01.jsonl/nested.txt"))
+        XCTAssertTrue(fm.fileExists(atPath: externalDir + "/2020-01-01.jsonl"))
+        XCTAssertTrue(res.protected.contains("2026-11-01.jsonl"))
+        XCTAssertTrue(fm.fileExists(atPath: paths.dayFile("2026-11-01")))
+        XCTAssertTrue(res.failed.contains { $0.contains("sources/shell") })
+        XCTAssertTrue(fm.fileExists(atPath: lockedSrc + "/2026-10-10.jsonl"))
+    }
+
+    func testIndexDuplicateSourceIdRecoveryAndShrinkToPartialLine() throws {
+        let srcDir = paths.sources + "/shell"
+        try FileManager.default.createDirectory(atPath: srcDir, withIntermediateDirectories: true)
+        let d1 = Zone.dayStart("2026-11-01")! + 1000
+        let d2 = Zone.dayStart("2026-11-02")! + 1000
+        let dupLine = Event(ts: d1, type: "source.shell.command", [("source", .s("shell")), ("id", .s("dup1")), ("command", .s("echo sharedcmd"))]).line() + "\n"
+        try dupLine.write(toFile: srcDir + "/2026-11-01.jsonl", atomically: true, encoding: .utf8)
+        let dupLine2 = Event(ts: d2, type: "source.shell.command", [("source", .s("shell")), ("id", .s("dup1")), ("command", .s("echo sharedcmd"))]).line() + "\n"
+        try dupLine2.write(toFile: srcDir + "/2026-11-02.jsonl", atomically: true, encoding: .utf8)
+        let idx = try Index(paths)
+        XCTAssertNotNil(idx.catchUp())
+        XCTAssertEqual(idx.search("sharedcmd").count, 1)
+
+        // Delete the earlier day file holding the winning (source, id); catchUp must re-adopt the surviving duplicate.
+        try FileManager.default.removeItem(atPath: srcDir + "/2026-11-01.jsonl")
+        XCTAssertNotNil(idx.catchUp())
+        XCTAssertEqual(idx.search("sharedcmd").count, 1)
+        let fp = idx.fingerprint()
+        XCTAssertNotNil(idx.reindex())
+        XCTAssertEqual(fp, idx.fingerprint())
+
+        // File shrinks to an unterminated line, then later grows past old offset: must not skip new lines.
+        let evFile = paths.dayFile("2026-11-02")
+        let big = (0..<10).map { i in Event(ts: d2 + Int64(i * 1000), type: "content.snapshot", [("app", .s("A")), ("text", .s("initial_\(i)_\(String(repeating: "z", count: 80))"))]).line() }.joined(separator: "\n") + "\n"
+        try big.write(toFile: evFile, atomically: true, encoding: .utf8)
+        XCTAssertNotNil(idx.catchUp())
+        let partial = Event(ts: d2 + 20_000, type: "content.snapshot", [("app", .s("A")), ("text", .s("rewritten_head_token"))]).line()
+        try partial.write(toFile: evFile, atomically: true, encoding: .utf8)
+        XCTAssertNotNil(idx.catchUp())
+        XCTAssertTrue(idx.search("initial_0_").isEmpty)
+        let grown = partial + "\n" + (0..<15).map { i in Event(ts: d2 + Int64((30 + i) * 1000), type: "content.snapshot", [("app", .s("A")), ("text", .s("after_\(i)_\(String(repeating: "y", count: 80))"))]).line() }.joined(separator: "\n") + "\n"
+        try grown.write(toFile: evFile, atomically: true, encoding: .utf8)
+        XCTAssertNotNil(idx.catchUp())
+        XCTAssertEqual(idx.search("rewritten_head_token").count, 1)
+    }
 }

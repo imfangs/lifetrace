@@ -40,7 +40,7 @@ public enum IndexError: Error { case open(String) }
 
 /// Derived SQLite (WAL) index over the JSONL log. Always rebuildable; never the source of truth.
 public final class Index {
-    static let layout = "4"
+    static let layout = "5"
     var db: OpaquePointer?
     let paths: Paths
 
@@ -49,26 +49,38 @@ public final class Index {
         paths.ensure()
         guard sqlite3_open(paths.index, &db) == SQLITE_OK else { throw IndexError.open(paths.index) }
         sqlite3_busy_timeout(db, 5000)
-        exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")
-        exec("CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT)")
+        _ = exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")
         if scalarText("SELECT v FROM meta WHERE k='layout'") != Index.layout {
-            exec("""
-            DROP TABLE IF EXISTS events; DROP TABLE IF EXISTS segments; DROP TABLE IF EXISTS files;
-            DROP TABLE IF EXISTS sources; DROP TABLE IF EXISTS fts;
-            CREATE TABLE events(file TEXT, line INTEGER, ts_ms INTEGER, day TEXT, type TEXT, seg TEXT, json TEXT, PRIMARY KEY(file, line));
-            CREATE INDEX events_ts ON events(ts_ms);
-            CREATE INDEX events_seg ON events(seg);
-            CREATE TABLE segments(seg TEXT, part INTEGER, start_ms INTEGER, end_ms INTEGER, day TEXT, app TEXT, bundle TEXT,
-              title TEXT, doc TEXT, url TEXT, host TEXT, dur_s REAL, active_s REAL, idle_s REAL, glance INTEGER, reason TEXT,
-              json TEXT, PRIMARY KEY(seg, part));
-            CREATE INDEX segments_start ON segments(start_ms);
-            CREATE TABLE files(name TEXT PRIMARY KEY, bytes INTEGER, lines INTEGER);
-            CREATE TABLE sources(source TEXT, id TEXT, ts_ms INTEGER, day TEXT, type TEXT, json TEXT, PRIMARY KEY(source, id));
-            CREATE INDEX sources_ts ON sources(ts_ms);
-            CREATE VIRTUAL TABLE fts USING fts5(text, kind UNINDEXED, ts_ms UNINDEXED, source UNINDEXED, app UNINDEXED,
-              ref UNINDEXED, file UNINDEXED, tokenize='trigram');
-            INSERT OR REPLACE INTO meta VALUES('layout', '\(Index.layout)');
-            """)
+            guard exec("BEGIN IMMEDIATE") else { throw IndexError.open(paths.index) }
+            let needMigrate = scalarText("SELECT v FROM meta WHERE k='layout'") != Index.layout
+            if needMigrate {
+                let ddl = """
+                CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT);
+                DROP TABLE IF EXISTS events; DROP TABLE IF EXISTS segments; DROP TABLE IF EXISTS files;
+                DROP TABLE IF EXISTS sources; DROP TABLE IF EXISTS fts;
+                CREATE TABLE events(file TEXT, line INTEGER, ts_ms INTEGER, day TEXT, type TEXT, seg TEXT, json TEXT, PRIMARY KEY(file, line));
+                CREATE INDEX events_ts ON events(ts_ms);
+                CREATE INDEX events_seg ON events(seg);
+                CREATE TABLE segments(seg TEXT, part INTEGER, start_ms INTEGER, end_ms INTEGER, day TEXT, app TEXT, bundle TEXT,
+                  title TEXT, doc TEXT, url TEXT, host TEXT, dur_s REAL, active_s REAL, idle_s REAL, glance INTEGER, reason TEXT,
+                  json TEXT, file TEXT, PRIMARY KEY(seg, part));
+                CREATE INDEX segments_start ON segments(start_ms);
+                CREATE INDEX segments_file ON segments(file);
+                CREATE TABLE files(name TEXT PRIMARY KEY, bytes INTEGER, lines INTEGER);
+                CREATE TABLE sources(source TEXT, id TEXT, ts_ms INTEGER, day TEXT, type TEXT, json TEXT, file TEXT, PRIMARY KEY(source, id));
+                CREATE INDEX sources_ts ON sources(ts_ms);
+                CREATE INDEX sources_file ON sources(file);
+                CREATE VIRTUAL TABLE fts USING fts5(text, kind UNINDEXED, ts_ms UNINDEXED, source UNINDEXED, app UNINDEXED,
+                  ref UNINDEXED, file UNINDEXED, tokenize='trigram');
+                INSERT OR REPLACE INTO meta VALUES('layout', '\(Index.layout)');
+                """
+                guard exec(ddl), exec("COMMIT") else {
+                    _ = exec("ROLLBACK")
+                    throw IndexError.open(paths.index)
+                }
+            } else {
+                _ = exec("COMMIT")
+            }
         }
     }
 
@@ -133,29 +145,64 @@ public final class Index {
         return TextCap.utf8Prefix(parts.joined(separator: "  "), 8192)
     }
 
-    /// Reads the complete lines appended to `path` since byte `offset`; calls `each(lineNumber, text)`.
-    /// A partial last line is left for the next call. Returns the new offset and line count.
-    func readNew(_ path: String, offset: Int64, lines: Int64, _ each: (Int64, String) -> Void) -> (Int64, Int64)? {
-        guard let fh = FileHandle(forReadingAtPath: path) else { return nil }
-        try? fh.seek(toOffset: UInt64(offset))
-        let data = (try? fh.readToEnd()) ?? Data()
-        try? fh.close()
-        guard let lastNL = data.lastIndex(of: 10) else { return nil }
-        let chunk = data[data.startIndex...lastNL]
-        var n = lines
-        for raw in chunk.split(separator: 10, omittingEmptySubsequences: false).dropLast() {
-            n += 1
-            if let text = String(data: raw, encoding: .utf8) { each(n, text) }
+    enum ReadOutcome { case ok(offset: Int64, lines: Int64, advanced: Bool); case error }
+
+    /// Streams complete lines appended to `path` since byte `offset` in bounded 64 KB chunks; calls `each(lineNumber, text)`.
+    /// Tracks scan position so very long lines are scanned in linear time. Partial trailing bytes wait for `\n`.
+    func readNew(_ path: String, offset: Int64, lines: Int64, _ each: (Int64, String) -> Void) -> ReadOutcome {
+        guard let fh = FileHandle(forReadingAtPath: path) else { return .error }
+        defer { try? fh.close() }
+        if offset > 0 {
+            do { try fh.seek(toOffset: UInt64(offset)) } catch { return .error }
         }
-        return (offset + Int64(chunk.count), n)
+        var pending = Data(), scanned = 0, consumed: Int64 = 0, n = lines
+        while true {
+            let chunk: Data
+            do { chunk = try fh.read(upToCount: 1 << 16) ?? Data() } catch { return .error }
+            if chunk.isEmpty { break }
+            pending.append(chunk)
+            var start = pending.startIndex
+            var searchFrom = pending.index(pending.startIndex, offsetBy: scanned)
+            while let nl = pending[searchFrom...].firstIndex(of: 10) {
+                n += 1
+                if let text = String(data: pending[start..<nl], encoding: .utf8) { each(n, text) }
+                consumed += Int64(nl - start + 1)
+                start = nl + 1
+                searchFrom = start
+            }
+            if start > pending.startIndex {
+                pending = Data(pending[start...])
+            }
+            scanned = pending.count
+        }
+        return .ok(offset: offset + consumed, lines: n, advanced: consumed > 0)
     }
 
-    /// Indexes bytes appended to day files (own events and external sources) since the last call.
-    /// Own files that shrank are re-indexed; source records are deduplicated on (source, id).
+    func deleteFtsForFiles(_ names: [String], ok: inout Bool) {
+        guard ok, !names.isEmpty else { return }
+        var i = 0
+        while i < names.count && ok {
+            let batch = Array(names[i..<min(i + 500, names.count)])
+            i += batch.count
+            let ph = Array(repeating: "?", count: batch.count).joined(separator: ",")
+            guard let st = prepare("DELETE FROM fts WHERE file IN (\(ph))") else { ok = false; return }
+            defer { sqlite3_finalize(st) }
+            bind(st, batch)
+            if sqlite3_step(st) != SQLITE_DONE { ok = false }
+        }
+    }
+
+    /// Indexes bytes appended to day files (own events and external sources) since the last call,
+    /// and purges rows belonging to deleted day files (verified via ENOENT).
+    /// Files that shrank are re-indexed; source records are deduplicated on (source, id).
     /// All-or-nothing: records and file offsets are committed in one transaction; on any SQLite error
     /// (e.g. the write lock is busy) it rolls back, keeps the old offsets and returns nil.
     @discardableResult
     public func catchUp() -> Int? { ingest(reset: false) }
+
+    /// Reclaims free space in `index.sqlite` after pruning old day files.
+    @discardableResult
+    public func vacuum() -> Bool { exec("VACUUM") }
 
     func ingest(reset: Bool) -> Int? {
         guard exec("BEGIN IMMEDIATE") else { return nil }
@@ -180,28 +227,67 @@ public final class Index {
             sqlite3_finalize(st)
         } else { ok = false }
         let insE = prepare("INSERT OR REPLACE INTO events VALUES(?,?,?,?,?,?,?)")
-        let insS = prepare("INSERT OR REPLACE INTO segments VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
-        let insSrc = prepare("INSERT OR IGNORE INTO sources VALUES(?,?,?,?,?,?)")
+        let insS = prepare("INSERT OR REPLACE INTO segments VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
+        let insSrc = prepare("INSERT OR IGNORE INTO sources VALUES(?,?,?,?,?,?,?)")
         let insF = prepare("INSERT INTO fts(text, kind, ts_ms, source, app, ref, file) VALUES(?,?,?,?,?,?,?)")
         let upF = prepare("INSERT OR REPLACE INTO files VALUES(?,?,?)")
-        let del = [prepare("DELETE FROM events WHERE file=?"), prepare("DELETE FROM fts WHERE file=?")]
-        defer { ([insE, insS, insSrc, insF, upF] + del).forEach { sqlite3_finalize($0) } }
+        let delOwn = [prepare("DELETE FROM events WHERE file=?"), prepare("DELETE FROM segments WHERE file=?")]
+        let delSrc = [prepare("DELETE FROM sources WHERE file=?")]
+        let delFile = prepare("DELETE FROM files WHERE name=?")
+        defer { ([insE, insS, insSrc, insF, upF, delFile] + delOwn + delSrc).forEach { sqlite3_finalize($0) } }
         var added = 0
         let files = paths.dayFiles().map { ($0, paths.events + "/" + $0, false) }
             + paths.sourceFiles().map { ("sources/" + $0, paths.sources + "/" + $0, true) }
+        let present = Set(files.map(\.0))
+        var ftsToDelete: [String] = []
+        var sourcesNeedingRescan: Set<String> = []
+        if !reset {
+            for stale in known.keys.sorted() where !present.contains(stale) && ok {
+                let isSrc = stale.hasPrefix("sources/")
+                let full = isSrc ? (paths.home + "/" + stale) : (paths.events + "/" + stale)
+                var st = stat()
+                // Only purge when the file is confirmed absent (ENOENT); transient read/permission errors keep state.
+                guard lstat(full, &st) != 0 && errno == ENOENT else { continue }
+                (isSrc ? delSrc : delOwn).forEach { step($0, [stale]) }
+                step(delFile, [stale])
+                ftsToDelete.append(stale)
+                if isSrc {
+                    let parts = stale.split(separator: "/")
+                    if parts.count >= 2 { sourcesNeedingRescan.insert(String(parts[1])) }
+                }
+            }
+            deleteFtsForFiles(ftsToDelete, ok: &ok)
+            ftsToDelete.removeAll()
+        }
         for (name, path, isSource) in files where ok {
-            let size = (try? FileManager.default.attributesOfItem(atPath: path)[.size] as? Int64) ?? 0
+            var st = stat()
+            guard lstat(path, &st) == 0 else { continue }
+            let size = Int64(st.st_size)
             var (offset, lines) = known[name] ?? (0, 0)
-            if size == offset { continue }
+            var forceRescan = false
+            if isSource && !sourcesNeedingRescan.isEmpty {
+                let parts = name.split(separator: "/")
+                if parts.count >= 2 && sourcesNeedingRescan.contains(String(parts[1])) { forceRescan = true }
+            }
+            if size == offset && !forceRescan { continue }
+            var shrank = false
             if size < offset {
-                if !isSource { del.forEach { step($0, [name]) } }
+                shrank = true
+                (isSource ? delSrc : delOwn).forEach { step($0, [name]) }
+                ftsToDelete.append(name)
                 offset = 0; lines = 0
+            } else if forceRescan {
+                offset = 0; lines = 0
+            }
+            if !ftsToDelete.isEmpty {
+                deleteFtsForFiles(ftsToDelete, ok: &ok)
+                ftsToDelete.removeAll()
             }
             let res = readNew(path, offset: offset, lines: lines) { line, lineText in
                 guard ok, let e = Event.parse(Substring(lineText)) else { return }
                 if isSource {
                     guard let src = e.str("source"), let id = e.str("id") ?? e.int("id").map(String.init) else { return }
-                    step(insSrc, [src, id, e.ts, Zone.day(e.ts), e.type, lineText])
+                    step(insSrc, [src, id, e.ts, Zone.day(e.ts), e.type, lineText, name])
                     guard ok, sqlite3_changes(db) > 0 else { return }
                     added += 1
                     let t = Index.sourceText(e)
@@ -215,11 +301,14 @@ public final class Index {
                     // A later record for the same (seg, part) — e.g. `revised: true` — replaces the earlier one.
                     let s = Seg(e)
                     step(insS, [s.seg, s.part, s.startMs, s.endMs, Zone.day(s.startMs), s.app, s.bundle, s.title, s.doc, s.url, s.host,
-                                s.dur, s.active, s.idle, s.glance, s.reason, lineText])
+                                s.dur, s.active, s.idle, s.glance, s.reason, lineText, name])
                 }
             }
-            guard let (newOffset, newLines) = res else { continue }
-            step(upF, [name, newOffset, newLines])
+            switch res {
+            case .error: continue
+            case .ok(let newOffset, let newLines, let advanced):
+                if advanced || shrank { step(upF, [name, newOffset, newLines]) }
+            }
         }
         if ok && exec("COMMIT") { return added }
         exec("ROLLBACK")

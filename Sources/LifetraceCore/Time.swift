@@ -57,6 +57,13 @@ public enum Zone {
     static func floorDiv(_ a: Int64, _ b: Int64) -> Int64 { a >= 0 ? a / b : -((-a + b - 1) / b) }
 
     private static func p2(_ v: Int64) -> String { v < 10 ? "0\(v)" : "\(v)" }
+    private static func p4(_ v: Int64) -> String {
+        if v < 0 { return "-\(p4(-v))" }
+        if v < 10 { return "000\(v)" }
+        if v < 100 { return "00\(v)" }
+        if v < 1000 { return "0\(v)" }
+        return "\(v)"
+    }
 
     /// "2026-11-01T21:51:23.123+08:00"
     public static func iso(_ ms: Int64) -> String {
@@ -66,25 +73,46 @@ public enum Zone {
         let (y, m, d) = civil(dayN)
         let h = rem / 3_600_000, mi = rem / 60000 % 60, s = rem / 1000 % 60, f = rem % 1000
         let fs = f < 10 ? "00\(f)" : (f < 100 ? "0\(f)" : "\(f)")
-        return "\(y)-\(p2(m))-\(p2(d))T\(p2(h)):\(p2(mi)):\(p2(s)).\(fs)\(suffix)"
+        return "\(p4(y))-\(p2(m))-\(p2(d))T\(p2(h)):\(p2(mi)):\(p2(s)).\(fs)\(suffix)"
     }
 
     /// Local calendar day "YYYY-MM-DD" (configured offset) of an instant.
     public static func day(_ ms: Int64) -> String {
-        let (y, m, d) = civil(floorDiv(ms + offsetMs, dayMs))
-        return "\(y)-\(p2(m))-\(p2(d))"
+        dayFromOrdinal(floorDiv(ms + offsetMs, dayMs))
+    }
+
+    public static func dayFromOrdinal(_ ord: Int64) -> String {
+        let (y, m, d) = civil(ord)
+        return "\(p4(y))-\(p2(m))-\(p2(d))"
+    }
+
+    /// Strict "YYYY-MM-DD" validation returning epoch day ordinal (rejects e.g. "2025-02-31").
+    public static func dayOrdinal(_ day: String) -> Int64? {
+        let c = Array(day)
+        guard c.count == 10, c[4] == "-", c[7] == "-",
+              c[0...3].allSatisfy(\.isASCII), c[5...6].allSatisfy(\.isASCII), c[8...9].allSatisfy(\.isASCII),
+              c[0...3].allSatisfy(\.isNumber), c[5...6].allSatisfy(\.isNumber), c[8...9].allSatisfy(\.isNumber),
+              let y = Int64(String(c[0...3])), let m = Int64(String(c[5...6])), let d = Int64(String(c[8...9])),
+              (1...12).contains(m), (1...31).contains(d) else { return nil }
+        let ord = days(y, m, d)
+        let (ry, rm, rd) = civil(ord)
+        guard ry == y && rm == m && rd == d else { return nil }
+        return ord
     }
 
     /// Instant (epoch ms) of local midnight that starts `day`.
     public static func dayStart(_ day: String) -> Int64? {
-        let p = day.split(separator: "-").compactMap { Int64($0) }
-        guard p.count == 3, (1...12).contains(p[1]), (1...31).contains(p[2]) else { return nil }
-        return days(p[0], p[1], p[2]) * dayMs - offsetMs
+        guard let ord = dayOrdinal(day) else { return nil }
+        let (prod, ov) = ord.multipliedReportingOverflow(by: dayMs)
+        guard !ov else { return nil }
+        let (res, ov2) = prod.subtractingReportingOverflow(offsetMs)
+        return ov2 ? nil : res
     }
 
     public static func addDays(_ day: String, _ n: Int) -> String {
-        guard let s = dayStart(day) else { return day }
-        return Zone.day(s + Int64(n) * dayMs)
+        guard let ord = dayOrdinal(day) else { return day }
+        let (target, ov) = ord.addingReportingOverflow(Int64(n))
+        return ov ? day : dayFromOrdinal(target)
     }
 
     public static func today() -> String { day(nowMs()) }

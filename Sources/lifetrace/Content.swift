@@ -35,8 +35,9 @@ final class ContentReader {
     var lastRead: Double = 0
     var lastSelNotify: Double = 0
     var segHash: (String, String)?          // (seg, hash) of the last snapshot
+    var recentDay = ""                      // local day of `recent` hashes (kept day-scoped so pruning old days never orphans `repeat: true`)
     var recent: [String] = []               // hashes of recently stored texts
-    var lastSelection: Int?                 // hash of the last stored selection
+    var lastSelection: String?              // FNV-1a hash of the last stored selection
     var privateVerdict: (win: Int?, isPrivate: Bool)?   // from the last full read of a browser window
 
     init(_ d: Daemon) { self.d = d }
@@ -195,9 +196,9 @@ final class ContentReader {
 
         var parts: [String] = []
         var bytes = 0, dropped = false
-        var seen = Set<Int>()
+        var seen = Set<String>()
         func add(_ s: String?, cap: Int = 1500) {
-            guard let s, case let t = s.trimmingCharacters(in: .whitespacesAndNewlines), t.count >= 2, seen.insert(t.hashValue).inserted else { return }
+            guard let s, case let t = s.trimmingCharacters(in: .whitespacesAndNewlines), t.count >= 2, seen.insert(TextCap.hash(t)).inserted else { return }
             guard bytes < ContentReader.maxBytes else { dropped = true; return }
             // Redact the whole candidate, then cut: a secret cut in half would no longer match the rules.
             let p = TextCap.utf8Prefix(Redact.apply(t), cap)
@@ -251,6 +252,8 @@ final class ContentReader {
 
         let joined = parts.joined(separator: "\n")
         guard !joined.isEmpty else { return }
+        let today = Zone.today()
+        if today != recentDay { recentDay = today; recent.removeAll(); segHash = nil }
         let text = TextCap.utf8Prefix(joined, ContentReader.maxBytes)
         let hash = TextCap.hash(text)
         let segId = d.seg.openSeg ?? ""
@@ -272,8 +275,9 @@ final class ContentReader {
         guard let fe = element(app, kAXFocusedUIElementAttribute), !insideSecure(fe),
               let (raw, total) = selectedText(fe) else { return }
         let sel = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard sel.count >= 2, sel.hashValue != lastSelection else { return }
-        lastSelection = sel.hashValue
+        let selHash = TextCap.hash(sel)
+        guard sel.count >= 2, selHash != lastSelection else { return }
+        lastSelection = selHash
         // Redact the bounded read first, then cut to 2 KB.
         let text = TextCap.utf8Prefix(Redact.apply(sel), 2048)
         let chars = total > raw.utf16.count ? total : sel.count

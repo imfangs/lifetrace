@@ -78,18 +78,28 @@ public enum Query {
     /// Filled-in segments carry `urlSrc = "history"`.
     struct Visit { let ts: Int64; let url: String; let title: String }
 
+    static func canonicalBrowser(_ name: String) -> String {
+        let lower = name.trimmingCharacters(in: .whitespaces).lowercased()
+        switch lower {
+        case "citro labs", "ego lite", "ego-browser": return "ego lite"
+        case "brave browser", "bravesoftware", "brave": return "brave"
+        case "zen browser", "zen": return "zen"
+        default: return lower
+        }
+    }
+
     public static func backfillURLs(_ segs: [Seg], sources: [Event]) -> [Seg] {
         var byBrowser: [String: [Visit]] = [:]
         for e in sources where e.type == "source.browser.visit" {
             guard let b = e.str("browser"), let u = e.str("url") else { continue }
-            byBrowser[b, default: []].append(Visit(ts: e.ts, url: u, title: e.str("title") ?? ""))
+            byBrowser[canonicalBrowser(b), default: []].append(Visit(ts: e.ts, url: u, title: e.str("title") ?? ""))
         }
         guard !byBrowser.isEmpty else { return segs }
         for k in Array(byBrowser.keys) { byBrowser[k]!.sort { $0.ts < $1.ts } }
         var out = segs
         for i in out.indices {
             let s = out[i]
-            guard s.url == nil, let app = s.app, let visits = byBrowser[app], let h = historyVisit(s, visits) else { continue }
+            guard s.url == nil, let app = s.app, let visits = byBrowser[canonicalBrowser(app)], let h = historyVisit(s, visits) else { continue }
             out[i].url = h.url
             out[i].urlSrc = "history"
             out[i].host = FocusCtx(url: h.url).host

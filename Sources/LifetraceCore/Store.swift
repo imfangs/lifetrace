@@ -13,6 +13,11 @@ public struct Config {
     public var content: Bool = true
     /// Bundle ids that never get layer-5 content. A trailing `*` matches a prefix. Replaces the defaults when set.
     public var contentExcludeBundles: [String] = Config.defaultContentExclude
+    /// Extra bundle ids appended to `contentExcludeBundles` without replacing the built-in defaults.
+    public var contentExcludeBundlesExtra: [String] = []
+    /// Optional retention window in local days for `lifetrace prune` (0 = unlimited unless `--days` is passed).
+    public static let maxRetentionDays = 36_500
+    public var retentionDays: Int = 0
     /// Fixed UTC offset for day files and ISO times, e.g. "+08:00" (see `Zone`). nil = machine offset at start.
     public var utcOffset: String?
     /// Apps whose window title says little (e.g. a GPU-drawn terminal workspace): bundle id -> argv of a command
@@ -32,7 +37,8 @@ public struct Config {
 
     public func contentExcluded(_ bundle: String?) -> Bool {
         guard let b = bundle else { return false }
-        return contentExcludeBundles.contains { $0.hasSuffix("*") ? b.hasPrefix($0.dropLast()) : b == $0 }
+        let patterns = contentExcludeBundles + contentExcludeBundlesExtra
+        return patterns.contains { $0.hasSuffix("*") ? b.hasPrefix($0.dropLast()) : b == $0 }
     }
 
     /// Optional JSON file; unknown keys ignored, missing keys keep defaults.
@@ -48,6 +54,8 @@ public struct Config {
         if let v = j["input_counts"]?.bool { c.inputCounts = v }
         if let v = j["content"]?.bool { c.content = v }
         if case .a(let xs)? = j["content_exclude_bundles"] { c.contentExcludeBundles = xs.compactMap(\.str) }
+        if case .a(let xs)? = j["content_exclude_bundles_extra"] { c.contentExcludeBundlesExtra = xs.compactMap(\.str) }
+        if let v = j["retention_days"]?.int, v >= 0, v <= Int64(Config.maxRetentionDays) { c.retentionDays = Int(v) }
         if let v = j["utc_offset"]?.str, Zone.parseOffset(v) != nil { c.utcOffset = v }
         if case .o(let kv)? = j["title_commands"] {
             for (b, v) in kv {
@@ -63,7 +71,10 @@ public struct Config {
         .o([("idle_threshold_s", .d(idleThresholdS)), ("idle_poll_s", .d(idlePollS)), ("title_throttle_s", .d(titleThrottleS)),
             ("glance_s", .d(glanceS)), ("ax", .b(ax)), ("browser_applescript", .b(browserAppleScript)),
             ("input_counts", .b(inputCounts)), ("content", .b(content)),
-            ("content_exclude_bundles", .a(contentExcludeBundles.map { .s($0) })), ("utc_offset", .s(Zone.suffix)),
+            ("content_exclude_bundles", .a(contentExcludeBundles.map { .s($0) })),
+            ("content_exclude_bundles_extra", .a(contentExcludeBundlesExtra.map { .s($0) })),
+            ("retention_days", .i(Int64(retentionDays))),
+            ("utc_offset", .s(Zone.suffix)),
             ("title_commands", .o(titleCommands.sorted { $0.key < $1.key }.map { ($0.key, .a($0.value.map { .s($0) })) }))])
     }
 }
@@ -109,6 +120,107 @@ public struct Paths {
     public func dayFiles() -> [String] {
         let names = (try? FileManager.default.contentsOfDirectory(atPath: events)) ?? []
         return names.filter { $0.hasSuffix(".jsonl") && $0.count == 16 }.sorted()
+    }
+
+    public struct PruneResult {
+        public let cutoffDay: String
+        public let files: [String]
+        public let failed: [String]
+        public let protected: [String]
+        public let bytes: Int64
+        public let dryRun: Bool
+    }
+
+    static func isRealDir(_ path: String) -> Bool {
+        var st = stat()
+        return lstat(path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFDIR
+    }
+
+    static func regularFileSize(_ path: String) -> Int64? {
+        var st = stat()
+        guard lstat(path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { return nil }
+        return Int64(st.st_size)
+    }
+
+    /// Removes day JSONL files (events/ and sources/<src>/) strictly older than the last `keepDays` local days
+    /// (including `today`). Only non-symlink regular `YYYY-MM-DD.jsonl` files inside non-symlink directories are
+    /// touched; source directories are locked with `.run.lock`; an active run's start day file is protected.
+    public func prune(keepDays: Int, today: String = Zone.today(), dryRun: Bool = false) -> PruneResult {
+        let clampedDays = max(1, min(keepDays, Config.maxRetentionDays))
+        guard let todayOrd = Zone.dayOrdinal(today) else {
+            return PruneResult(cutoffDay: today, files: [], failed: ["invalid today date: \(today)"], protected: [], bytes: 0, dryRun: dryRun)
+        }
+        let cutoffOrd = todayOrd - Int64(clampedDays - 1)
+        let cutoff = Zone.dayFromOrdinal(cutoffOrd)
+        let fm = FileManager.default
+        var removed: [String] = []
+        var failed: [String] = []
+        var protectedFiles: [String] = []
+        var totalBytes: Int64 = 0
+
+        // Protect the start-day file (and any later event day files) of a currently open run so
+        // live replay / crash recovery never loses its recorder.start or open segment origin.
+        var activeStartOrd: Int64?
+        let (replayed, _, _) = Log.replayLastRun(self, glanceS: 2)
+        if replayed.openSeg != nil {
+            var runStartTs: Int64?
+            Log.forEachSinceLastStart(self) { e in if runStartTs == nil && e.type == "recorder.start" { runStartTs = e.ts } }
+            if let ts = runStartTs { activeStartOrd = Zone.dayOrdinal(Zone.day(ts)) }
+        }
+
+        func consider(rel: String, full: String, filename: String, protectFrom: Int64?) {
+            guard filename.count == 16, filename.hasSuffix(".jsonl") else { return }
+            let day = String(filename.prefix(10))
+            guard let ord = Zone.dayOrdinal(day), ord < cutoffOrd else { return }
+            guard let sz = Paths.regularFileSize(full) else { return }
+            if let p = protectFrom, ord >= p {
+                protectedFiles.append(rel)
+                return
+            }
+            if !dryRun {
+                guard unlink(full) == 0 else {
+                    failed.append("\(rel): \(String(cString: strerror(errno)))")
+                    return
+                }
+            }
+            removed.append(rel)
+            totalBytes += sz
+        }
+
+        if Paths.isRealDir(events) {
+            for name in dayFiles() { consider(rel: name, full: events + "/" + name, filename: name, protectFrom: activeStartOrd) }
+        }
+
+        if Paths.isRealDir(sources) {
+            let srcs = ((try? fm.contentsOfDirectory(atPath: sources)) ?? []).sorted().filter { !$0.hasPrefix(".") }
+            for src in srcs {
+                let srcDir = sources + "/" + src
+                guard Paths.isRealDir(srcDir) else { continue }
+                var lockFD: Int32 = -1
+                if !dryRun {
+                    let lockPath = srcDir + "/.run.lock"
+                    var st = stat()
+                    if lstat(lockPath, &st) == 0 && (st.st_mode & S_IFMT) == S_IFLNK {
+                        failed.append("sources/\(src): refusing symlink .run.lock")
+                        continue
+                    }
+                    lockFD = open(lockPath, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0o600)
+                    if lockFD < 0 || flock(lockFD, LOCK_EX | LOCK_NB) != 0 {
+                        let reason = lockFD < 0 ? String(cString: strerror(errno)) : "source busy"
+                        if lockFD >= 0 { close(lockFD) }
+                        failed.append("sources/\(src): \(reason)")
+                        continue
+                    }
+                }
+                defer { if lockFD >= 0 { flock(lockFD, LOCK_UN); close(lockFD) } }
+                let names = ((try? fm.contentsOfDirectory(atPath: srcDir)) ?? []).filter { $0.hasSuffix(".jsonl") }.sorted()
+                for name in names {
+                    consider(rel: "sources/\(src)/\(name)", full: srcDir + "/" + name, filename: name, protectFrom: nil)
+                }
+            }
+        }
+
+        return PruneResult(cutoffDay: cutoff, files: removed, failed: failed, protected: protectedFiles, bytes: totalBytes, dryRun: dryRun)
     }
 }
 

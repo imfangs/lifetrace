@@ -61,6 +61,8 @@ def history_paths(home, cache=None):
                 app = vendor.name
                 if vendor.name in ('Google', 'Microsoft') and relative.parts:
                     app += ' ' + relative.parts[0]
+                elif vendor.name == 'Citro Labs' and relative.parts:
+                    app = relative.parts[0]
                 elif vendor.name == 'BraveSoftware':
                     app = 'Brave'
                 found.append((path, app, str(relative)))
@@ -408,10 +410,54 @@ def git_roots(home, config=None):
     return [Path(home + r[1:] if r.startswith('~') else r) for r in roots if isinstance(r, str)]
 
 
+def git_exclude_roots(home, config=None):
+    roots = (config or {}).get('git_exclude_roots') or ()
+    home = str(home)
+    paths, inodes = [], set()
+    for r in roots:
+        if isinstance(r, str) and r:
+            p = Path(home + r[1:] if r.startswith('~') else r)
+            try:
+                rp = p.resolve()
+            except OSError:
+                rp = p
+            paths.append(rp)
+            try:
+                st = rp.stat()
+                inodes.add((st.st_dev, st.st_ino))
+            except OSError:
+                pass
+    return paths, inodes
+
+
+def _is_excluded(path, excluded):
+    ex_paths, ex_inodes = excluded
+    if not ex_paths and not ex_inodes:
+        return False
+    try:
+        resolved = path.resolve()
+    except OSError:
+        resolved = path
+    if any(resolved == ex or ex in resolved.parents for ex in ex_paths):
+        return True
+    if ex_inodes:
+        for anc in (resolved, *resolved.parents):
+            try:
+                st = anc.stat()
+                if (st.st_dev, st.st_ino) in ex_inodes:
+                    return True
+            except OSError:
+                continue
+    return False
+
+
 def repositories(home, config=None):
     result = {}
+    excluded = git_exclude_roots(home, config)
     candidates, seen = [], set()
     for root in git_roots(home, config):
+        if _is_excluded(root, excluded):
+            continue
         try:
             st = root.stat()
         except OSError:
@@ -420,12 +466,14 @@ def repositories(home, config=None):
         if root.is_dir() and (st.st_dev, st.st_ino) not in seen:
             seen.add((st.st_dev, st.st_ino))
             candidates.append(root)  # A root may itself be a repository.
-            candidates.extend(root.iterdir())
+            candidates.extend(p for p in root.iterdir() if not _is_excluded(p, excluded))
     # Also include a container's immediate repo children (e.g. workspace groups).
     for parent in list(candidates):
-        if parent.is_dir() and not (parent / '.git').exists():
-            candidates.extend(p for p in parent.iterdir() if p.is_dir())
+        if parent.is_dir() and not (parent / '.git').exists() and not _is_excluded(parent, excluded):
+            candidates.extend(p for p in parent.iterdir() if p.is_dir() and not _is_excluded(p, excluded))
     for repo in sorted(candidates):
+        if _is_excluded(repo, excluded):
+            continue
         dot = repo / '.git'
         if dot.is_dir():
             common = dot.resolve()
@@ -435,8 +483,11 @@ def repositories(home, config=None):
             common = (gitdir / commonfile.read_text().strip()).resolve() if commonfile.exists() else gitdir
         else:
             continue
-        # Report the main repo path even when its worktree was discovered first.
+        # Report the main repo path even when its worktree was discovered first,
+        # and re-check exclusions on the resolved main repo and commondir.
         main = common.parent if common.name == '.git' else repo
+        if _is_excluded(main, excluded) or _is_excluded(common, excluded):
+            continue
         st = common.stat()
         result.setdefault((st.st_dev, st.st_ino), main)
     return sorted(set(result.values()))

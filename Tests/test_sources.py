@@ -982,6 +982,33 @@ READERS = {'notes': notes}
             with core.snapshot(p) as snap:
                 self.assertEqual(snap.execute('SELECT x FROM t').fetchone()[0], 42)
 
+    def test_browser_discovery_citro_labs_ego_lite(self):
+        p = self.path('Library/Application Support/Citro Labs/ego lite/Profile 1/History')
+        p.write_text('stub')
+        found = readers.history_paths(self.home)
+        self.assertIn((p, 'ego lite', 'ego lite/Profile 1'), found)
+
+    def test_git_exclude_roots_skips_excluded_subtree(self):
+        keep = self.home / 'workspace/study/my-repo'
+        skip = self.home / 'workspace/study/refer-projects/third-party'
+        (keep / '.git').mkdir(parents=True)
+        (skip / '.git').mkdir(parents=True)
+        cfg = {'git_roots': ['~/workspace/study'], 'git_exclude_roots': ['~/workspace/study/refer-projects']}
+        repos = readers.repositories(self.home, cfg)
+        self.assertEqual(repos, [keep.resolve()])
+
+    def test_git_exclude_roots_blocks_linked_worktree_to_excluded_main(self):
+        main_repo = self.home / 'workspace/study/refer-projects/secret-main'
+        wt_gitdir = main_repo / '.git/worktrees/wt1'
+        wt_gitdir.mkdir(parents=True)
+        (wt_gitdir / 'commondir').write_text('../..\n')
+        wt_repo = self.home / 'workspace/side/linked-wt'
+        wt_repo.mkdir(parents=True)
+        (wt_repo / '.git').write_text(f'gitdir: {wt_gitdir}\n')
+        cfg = {'git_roots': ['~/workspace/side', '~/workspace/study'],
+               'git_exclude_roots': ['~/workspace/study/refer-projects']}
+        self.assertEqual(readers.repositories(self.home, cfg), [])
+
 
 if __name__ == '__main__':
     unittest.main()
