@@ -817,5 +817,15 @@ final class ReviewFixTests: PinnedZoneCase {
         try grown.write(toFile: evFile, atomically: true, encoding: .utf8)
         XCTAssertNotNil(idx.catchUp())
         XCTAssertEqual(idx.search("rewritten_head_token").count, 1)
+
+        // Overview counts recorded days, events, and sources accurately.
+        let ov = idx.overview(today: "2026-11-02")
+        XCTAssertEqual(ov.recordedDays, 1)
+        XCTAssertEqual(ov.firstDay, "2026-11-02")
+        XCTAssertEqual(ov.todayEvents, 16)
+        XCTAssertEqual(ov.totalEvents, 16)
+        XCTAssertEqual(ov.todaySources, 1)
+        XCTAssertEqual(ov.totalSources, 1)
+        XCTAssertGreaterThan(paths.storageBytes(), 0)
     }
 }

@@ -2,6 +2,7 @@ import Foundation
 import ApplicationServices
 import AppKit
 import LifetraceCore
+import LifetraceDaemon
 
 let usage = """
 lifetrace \(lifetraceVersion) — a local record of how you use this Mac (no screen recording, screenshots or audio)

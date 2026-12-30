@@ -1,14 +1,14 @@
 import Darwin
 
 /// Resource usage of another process without sudo (same user).
-struct ProcStats {
-    var footprintMB: Double     // what Activity Monitor calls "Memory"
-    var rssMB: Double
-    var cpuSeconds: Double
-    var uptimeSeconds: Double
-    var avgCPUPercent: Double { uptimeSeconds > 0 ? cpuSeconds / uptimeSeconds * 100 : 0 }
+public struct ProcStats {
+    public var footprintMB: Double     // what Activity Monitor calls "Memory"
+    public var rssMB: Double
+    public var cpuSeconds: Double
+    public var uptimeSeconds: Double
+    public var avgCPUPercent: Double { uptimeSeconds > 0 ? cpuSeconds / uptimeSeconds * 100 : 0 }
 
-    static func of(_ pid: pid_t) -> ProcStats? {
+    public static func of(_ pid: pid_t) -> ProcStats? {
         var ru = rusage_info_v2()
         let ok = withUnsafeMutablePointer(to: &ru) {
             $0.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) { proc_pid_rusage(pid, RUSAGE_INFO_V2, $0) }

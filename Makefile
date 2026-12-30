@@ -14,7 +14,21 @@ BIN = $(PREFIX)/bin/lifetrace
 # signing (the grant must then be given again after every rebuild). Override: SIGN_IDENTITY="...".
 SIGN_IDENTITY ?= $(shell security find-identity -v -p codesigning 2>/dev/null | grep -o '"Apple Development: [^"]*"' | head -1 | tr -d '"')
 
-.PHONY: build test test-swift test-python install uninstall install-sources
+.PHONY: build test test-swift test-python install install-app uninstall install-sources
+
+install-app:
+	chmod +x scripts/build_app.sh
+	bash scripts/build_app.sh
+	mkdir -p "$(LAUNCH_AGENTS)" "$$(dirname "$(LOG)")"
+	cp launchd/recorder.plist.in "$(LAUNCH_AGENTS)/$(LABEL).plist"
+	plutil -replace Label -string "$(LABEL)" "$(LAUNCH_AGENTS)/$(LABEL).plist"
+	plutil -replace ProgramArguments -json '["/Applications/Lifetrace.app/Contents/MacOS/LifetraceApp"]' "$(LAUNCH_AGENTS)/$(LABEL).plist"
+	plutil -replace ProcessType -string "Interactive" "$(LAUNCH_AGENTS)/$(LABEL).plist"
+	plutil -remove Nice "$(LAUNCH_AGENTS)/$(LABEL).plist"
+	plutil -replace StandardOutPath -string "$(LOG)" "$(LAUNCH_AGENTS)/$(LABEL).plist"
+	plutil -replace StandardErrorPath -string "$(LOG)" "$(LAUNCH_AGENTS)/$(LABEL).plist"
+	plutil -lint "$(LAUNCH_AGENTS)/$(LABEL).plist"
+	@echo "installed /Applications/Lifetrace.app and updated $(LAUNCH_AGENTS)/$(LABEL).plist"
 
 build:
 	swift build -c release

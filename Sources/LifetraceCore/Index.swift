@@ -402,6 +402,37 @@ public final class Index {
         return res
     }
 
+    public struct Overview {
+        public var recordedDays: Int
+        public var firstDay: String?
+        public var totalEvents: Int64
+        public var todayEvents: Int64
+        public var totalSources: Int64
+        public var todaySources: Int64
+        public var totalRecords: Int64 { totalEvents + totalSources }
+        public var todayRecords: Int64 { todayEvents + todaySources }
+    }
+
+    func scalarInt(_ sql: String, _ vals: [Any?] = []) -> Int64 {
+        guard let st = prepare(sql) else { return 0 }
+        defer { sqlite3_finalize(st) }
+        if !vals.isEmpty { bind(st, vals) }
+        return sqlite3_step(st) == SQLITE_ROW ? sqlite3_column_int64(st, 0) : 0
+    }
+
+    /// Fast aggregate counts for menu-bar status cards (events + external sources + recorded days).
+    public func overview(today: String = Zone.today()) -> Overview {
+        let totalEvents = scalarInt("SELECT COUNT(*) FROM events")
+        let todayEvents = scalarInt("SELECT COUNT(*) FROM events WHERE day = ?", [today])
+        let totalSources = scalarInt("SELECT COUNT(*) FROM sources")
+        let todaySources = scalarInt("SELECT COUNT(*) FROM sources WHERE day = ?", [today])
+        let recordedDays = Int(scalarInt("SELECT COUNT(DISTINCT day) FROM (SELECT day FROM events UNION SELECT day FROM sources)"))
+        let firstDay = scalarText("SELECT MIN(day) FROM (SELECT day FROM events UNION SELECT day FROM sources)")
+        return Overview(recordedDays: recordedDays, firstDay: firstDay,
+                        totalEvents: totalEvents, todayEvents: todayEvents,
+                        totalSources: totalSources, todaySources: todaySources)
+    }
+
     /// Stable dump used by tests to prove rebuilds are identical.
     public func fingerprint() -> String {
         var out = ""

@@ -14,7 +14,7 @@ import LifetraceCore
 /// - memory is bounded too: text is read through bounded ranges (`maxReadChars`), children in bounded pages,
 ///   and only hashes are kept for dedupe;
 /// - each text is redacted before it is cut, the result capped at 4 KB and stored only when its hash changed.
-final class ContentReader {
+public final class ContentReader {
     static let stableS = 3.0, rereadS = 60.0, selectionQuietS = 1.5
     static let maxBytes = 4096, maxNodes = 400, maxDepth = 40, budgetMs = 30.0
     /// UTF-16 units read from one element at most (selection, visible text); a full value only when it is no longer.
@@ -184,7 +184,7 @@ final class ContentReader {
         return (s, s.utf16.count)
     }
 
-    func snapshot(why: String, anyWindow: Bool = false) {
+    public func snapshot(why: String, anyWindow: Bool = false) {
         guard enabled, d.observedPid != 0, let f = d.lastFocus, f.pid == Int(d.observedPid) else { return }
         let start = DispatchTime.now().uptimeNanoseconds
         func elapsedMs() -> Double { Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6 }

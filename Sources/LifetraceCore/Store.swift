@@ -79,7 +79,7 @@ public struct Config {
     }
 }
 
-public struct Paths {
+public struct Paths: Sendable {
     public let home: String
     public let config: String
     public var events: String { home + "/events" }
@@ -221,6 +221,20 @@ public struct Paths {
         }
 
         return PruneResult(cutoffDay: cutoff, files: removed, failed: failed, protected: protectedFiles, bytes: totalBytes, dryRun: dryRun)
+    }
+
+    /// Total bytes on disk under `home` (events, sources, SQLite index + WAL).
+    public func storageBytes() -> Int64 {
+        let fm = FileManager.default
+        guard let e = fm.enumerator(atPath: home) else { return 0 }
+        var total: Int64 = 0
+        while let rel = e.nextObject() as? String {
+            var st = stat()
+            if lstat(home + "/" + rel, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG {
+                total += Int64(st.st_size)
+            }
+        }
+        return total
     }
 }
 

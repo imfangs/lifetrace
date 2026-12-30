@@ -32,18 +32,18 @@ private let tapCallback: CGEventTapCallBack = { _, type, event, refcon in
 /// until the OS delivers a notification. The only timers are the idle deadline (see `scheduleIdle`),
 /// the title throttle and an optional pause expiry; layer 4 adds a one-shot minute flush armed only by input,
 /// layer 5 one-shot content timers armed only by focus/AX changes.
-final class Daemon {
-    let paths: Paths
-    let cfg: Config
-    let journal: Journal
-    let seg: Segmenter
+public final class Daemon {
+    public let paths: Paths
+    public let cfg: Config
+    public let journal: Journal
+    public let seg: Segmenter
     let axForcedOff: Bool
-    var axTrusted = false
-    var axOK: Bool { axTrusted && cfg.ax && !axForcedOff }
+    public var axTrusted = false
+    public var axOK: Bool { axTrusted && cfg.ax && !axForcedOff }
 
-    var locked = false, asleep = false, displayAsleep = false
-    var paused = false, pausedUntil: Int64?
-    var away: Bool { locked || asleep || displayAsleep || paused }
+    public var locked = false, asleep = false, displayAsleep = false
+    public var paused = false, pausedUntil: Int64?
+    public var away: Bool { locked || asleep || displayAsleep || paused }
 
     var idle = false
     var idleSinceMs: Int64 = 0
@@ -51,9 +51,9 @@ final class Daemon {
     var pauseTimer: DispatchSourceTimer?
 
     var observer: AXObserver?
-    var observedPid: pid_t = 0
+    public var observedPid: pid_t = 0
     var observedWindow: AXUIElement?
-    var lastFocus: FocusCtx?
+    public var lastFocus: FocusCtx?
     var lastTitleCheck: Double = 0
     var titlePending = false
     var lastTitleCommand: Double = 0
@@ -61,21 +61,23 @@ final class Daemon {
     var noWebArea: Set<pid_t> = []
     var sources: [DispatchSourceSignal] = []
     var lockFD: Int32 = -1
+    var started = false
 
     // Layer 4: input counts (listen-only event tap; counts only).
     var tap: CFMachPort?
     var tapSource: CFRunLoopSource?
-    var inputListenAccess = false
+    public var inputListenAccess = false
     var segInput = InputCounts()        // since the last event fed to the segmenter
     var minuteInput = InputCounts()     // since the last activity.minute
     var minuteStartMs: Int64 = 0
     var minuteTimer: DispatchSourceTimer?
     var pbCount = 0
-    var inputOK: Bool { tap != nil && (axOK || inputListenAccess) }
+    public var inputOK: Bool { tap != nil && (axOK || inputListenAccess) }
 
-    lazy var content = ContentReader(self)
+    public lazy var content = ContentReader(self)
+    public var onStateChange: (() -> Void)?
 
-    init(paths: Paths, cfg: Config) {
+    public init(paths: Paths, cfg: Config) {
         self.paths = paths; self.cfg = cfg
         journal = Journal(paths)
         seg = Segmenter(glanceS: cfg.glanceS)
@@ -85,7 +87,7 @@ final class Daemon {
     func now() -> Int64 { Zone.nowMs() }
 
     /// Set by `lifetrace _probe-content`: print records instead of journaling them.
-    var probeOut: ((Event) -> Void)?
+    public var probeOut: ((Event) -> Void)?
 
     func emit(_ type: String, _ fields: [(String, J)] = [], ts: Int64? = nil) {
         if let probeOut { probeOut(Event(ts: ts ?? now(), type: type, fields)); return }
@@ -105,13 +107,17 @@ final class Daemon {
 
     // MARK: lifecycle
 
-    func run() -> Never {
+    /// Starts recording inside an already-running main RunLoop (e.g. NSApplication).
+    /// Returns false if another recorder instance already holds `daemon.lock`.
+    @discardableResult
+    public func startInExistingRunLoop(handleExitSignals: Bool = false) -> Bool {
         paths.ensure()
         lockFD = open(paths.lock, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
         if lockFD < 0 || flock(lockFD, LOCK_EX | LOCK_NB) != 0 {
-            FileHandle.standardError.write("lifetrace daemon already running\n".data(using: .utf8)!)
-            exit(3)
+            if lockFD >= 0 { close(lockFD); lockFD = -1 }
+            return false
         }
+        started = true
         setpriority(PRIO_PROCESS, 0, 10)
         append(Log.recovery(paths, glanceS: cfg.glanceS))
 
@@ -129,19 +135,47 @@ final class Daemon {
         applyControl(by: "start")
         writeState()
         registerNotifications()
-        registerSignals()
+        registerSignals(includeExit: handleExitSignals)
         if !away { announceFront(reason: "start") }
         scheduleIdle()
+        return true
+    }
+
+    public func run() -> Never {
+        guard startInExistingRunLoop(handleExitSignals: true) else {
+            FileHandle.standardError.write("lifetrace daemon already running\n".data(using: .utf8)!)
+            exit(3)
+        }
         CFRunLoopRun()
         exit(0)
     }
 
-    func stop(reason: String) -> Never {
+    public func shutdown(reason: String = "signal") {
+        guard started else { return }
+        started = false
+        idleTimer?.cancel(); idleTimer = nil
+        pauseTimer?.cancel(); pauseTimer = nil
+        minuteTimer?.cancel(); minuteTimer = nil
+        dropObserver()
         flushMinute()
+        stopTap()
         endIdle(reason: "away")
         emit("recorder.stop", [("reason", .s(reason))])
         writeState(running: false)
+        if lockFD >= 0 { flock(lockFD, LOCK_UN); close(lockFD); lockFD = -1 }
+    }
+
+    func stop(reason: String) -> Never {
+        shutdown(reason: reason)
         exit(0)
+    }
+
+    public func setPaused(_ pause: Bool, minutes: Double? = nil) {
+        var kv: [(String, J)] = [("paused", .b(pause))]
+        if pause, let m = minutes, m > 0 { kv.append(("until", .s(Zone.iso(now() + Int64(m * 60_000))))) }
+        try? (J.o(kv).encode() + "\n").write(toFile: paths.control, atomically: true, encoding: .utf8)
+        applyControl(by: "cli")
+        writeState()
     }
 
     func writeState(running: Bool = true) {
@@ -153,6 +187,7 @@ final class Daemon {
                        ("write_errors", .i(Int64(journal.failed))), ("last_write_error", journal.lastError.map { .s($0) } ?? .null),
                        ("config", cfg.json)])
         try? (j.encode() + "\n").write(toFile: paths.state, atomically: true, encoding: .utf8)
+        onStateChange?()
     }
     let startedMs = Zone.nowMs()
 
@@ -194,8 +229,9 @@ final class Daemon {
         }
     }
 
-    func registerSignals() {
-        for sig in [SIGTERM, SIGINT, SIGHUP, SIGUSR1] {
+    func registerSignals(includeExit: Bool = true) {
+        let sigs = includeExit ? [SIGTERM, SIGINT, SIGHUP, SIGUSR1] : [SIGUSR1]
+        for sig in sigs {
             signal(sig, SIG_IGN)
             let s = DispatchSource.makeSignalSource(signal: sig, queue: .main)
             s.setEventHandler { [unowned self] in
@@ -206,7 +242,7 @@ final class Daemon {
         }
     }
 
-    func recheckPermission() {
+    public func recheckPermission() {
         let t = AXIsProcessTrusted()
         let listen = CGPreflightListenEventAccess()
         let axChanged = t != axTrusted
