@@ -676,6 +676,7 @@ final class ReviewFixTests: PinnedZoneCase {
         try #"{"content_exclude_bundles_extra":["com.example.chat.*","com.secret.app"],"retention_days":90}"#.write(toFile: cfgPath, atomically: true, encoding: .utf8)
         let c = Config.load(cfgPath)
         XCTAssertEqual(c.retentionDays, 90)
+        XCTAssertTrue(c.contentExcluded("dev.lifetrace.app"))
         XCTAssertTrue(c.contentExcluded("com.1password.mac"))
         XCTAssertTrue(c.contentExcluded("com.alipay.wallet"))
         XCTAssertTrue(c.contentExcluded("com.example.chat.main"))

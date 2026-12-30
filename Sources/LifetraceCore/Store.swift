@@ -26,6 +26,7 @@ public struct Config {
     public var titleCommands: [String: [String]] = [:]
 
     public static let defaultContentExclude = [
+        "dev.lifetrace.app",
         "com.1password.*", "com.agilebits.*", "com.bitwarden.desktop", "com.apple.keychainaccess", "com.apple.Passwords",
         "org.keepassxc.keepassxc", "com.lastpass.LastPass", "com.dashlane.*", "in.sinew.Enpass-Desktop",
         "so.onekey.wallet.desktop", "com.ledger.*",
