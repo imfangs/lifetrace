@@ -5,10 +5,12 @@ import Foundation
 public final class Segmenter {
     public static let awayStart: [String: String] = [
         "presence.lock": "lock", "presence.sleep": "sleep", "presence.display_sleep": "display",
+        "presence.idle_away": "idle_away",
         "recorder.pause": "pause", "recorder.stop": "stop",
     ]
     public static let awayEnd: [String: String] = [
         "presence.unlock": "lock", "presence.wake": "sleep", "presence.display_wake": "display",
+        "presence.idle_return": "idle_away",
         "recorder.resume": "pause",
     ]
 

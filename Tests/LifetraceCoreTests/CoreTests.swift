@@ -829,4 +829,47 @@ final class ReviewFixTests: PinnedZoneCase {
         XCTAssertEqual(ov.totalSources, 1)
         XCTAssertGreaterThan(paths.storageBytes(), 0)
     }
+
+    func testIdleAwayPromotesAndResumes() throws {
+        // Default away_after_idle_s is 900s; 0 disables it; values below idle_threshold_s clamp up.
+        let def = Config()
+        XCTAssertEqual(def.awayAfterIdleS, 900)
+        XCTAssertEqual(def.effectiveAwayAfterIdleS, 900)
+        let cfgPath = paths.home + "/idle_away_cfg.json"
+        paths.ensure()
+        try #"{"idle_threshold_s":120,"away_after_idle_s":60}"#.write(toFile: cfgPath, atomically: true, encoding: .utf8)
+        XCTAssertEqual(Config.load(cfgPath).effectiveAwayAfterIdleS, 120)
+        try #"{"away_after_idle_s":0}"#.write(toFile: cfgPath, atomically: true, encoding: .utf8)
+        XCTAssertEqual(Config.load(cfgPath).effectiveAwayAfterIdleS, 0)
+
+        // Segmenter + Query.timeline turn prolonged idle into an away (why: idle_away) gap.
+        let s = Segmenter()
+        let raw = [
+            ev(0, "recorder.start"),
+            app(0, "Claude"),
+            ev(60, "presence.idle_start"),
+            ev(960, "presence.idle_end", [("idle_s", .d(900)), ("reason", .s("away"))]),
+            ev(960, "presence.idle_away", [("threshold_s", .d(900))]),
+            app(1500, "PopupApp"), // background app stealing focus while away must not open a segment
+            ev(3600, "presence.idle_return", [("reason", .s("input"))]),
+            app(3600, "Claude"),
+            ev(3660, "recorder.stop"),
+        ]
+        var all: [Event] = []
+        for e in raw { all += s.feed(e) }
+        let segs = all.filter { $0.type == "segment.end" }.map(Seg.init)
+        XCTAssertEqual(segs.count, 2)
+        XCTAssertEqual(segs[0].reason, "idle_away")
+        XCTAssertEqual(segs[0].active, 60)
+        XCTAssertEqual(segs[0].idle, 900)
+        XCTAssertEqual(segs[1].dur, 60)
+        XCTAssertEqual(s.away, ["stop"])
+
+        let tl = Query.timeline(day: "2026-11-01", segs: segs, events: all)
+        guard case .a(let items)? = tl["items"] else { return XCTFail("missing timeline items") }
+        let aways = items.filter { $0["kind"]?.str == "away" }
+        XCTAssertEqual(aways.count, 1)
+        XCTAssertEqual(aways[0]["why"]?.str, "idle_away")
+        XCTAssertEqual(aways[0]["dur_s"]?.dbl, 2640)
+    }
 }

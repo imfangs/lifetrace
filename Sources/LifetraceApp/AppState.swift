@@ -27,6 +27,7 @@ struct DashboardSnapshot: Equatable {
 final class AppState: ObservableObject {
     @Published var running = false
     @Published var paused = false
+    @Published var idleAway = false
     @Published var axTrusted = false
     @Published var axOK = false
     @Published var inputOK = false
@@ -77,6 +78,7 @@ final class AppState: ObservableObject {
 
     func syncFromDaemon() {
         paused = daemon.paused
+        idleAway = daemon.idleAway
         axTrusted = daemon.axTrusted
         axOK = daemon.axOK
         inputOK = daemon.inputOK
@@ -260,6 +262,7 @@ final class AppState: ObservableObject {
         if conflictMessage != nil { return "检测到重复实例" }
         if !running { return "未启动" }
         if paused { return "已暂停" }
+        if idleAway { return "长空闲待机" }
         return axOK ? "静默采集中" : "仅应用级采集"
     }
 

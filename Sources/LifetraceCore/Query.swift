@@ -24,6 +24,7 @@ public enum Query {
 
     static let awayWhy: [String: String] = [
         "presence.lock": "lock", "presence.sleep": "sleep", "presence.display_sleep": "display_sleep",
+        "presence.idle_away": "idle_away",
         "recorder.pause": "pause", "recorder.stop": "recorder_off",
     ]
 

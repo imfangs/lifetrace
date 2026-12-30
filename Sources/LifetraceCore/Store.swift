@@ -3,6 +3,8 @@ import Foundation
 public struct Config {
     public var idleThresholdS: Double = 60
     public var idlePollS: Double = 3
+    /// Promote prolonged idle (no input for N s) into `away` (for always-on / nosleep Macs). 0 = disabled.
+    public var awayAfterIdleS: Double = 900
     public var titleThrottleS: Double = 5
     public var glanceS: Double = 2
     public var ax: Bool = true
@@ -42,12 +44,17 @@ public struct Config {
         return patterns.contains { $0.hasSuffix("*") ? b.hasPrefix($0.dropLast()) : b == $0 }
     }
 
+    public var effectiveAwayAfterIdleS: Double {
+        awayAfterIdleS > 0 ? max(awayAfterIdleS, idleThresholdS) : 0
+    }
+
     /// Optional JSON file; unknown keys ignored, missing keys keep defaults.
     public static func load(_ path: String) -> Config {
         var c = Config()
         guard let text = try? String(contentsOfFile: path, encoding: .utf8), let j = J.parse(text) else { return c }
         if let v = j["idle_threshold_s"]?.dbl, v >= 5 { c.idleThresholdS = v }
         if let v = j["idle_poll_s"]?.dbl, v >= 1 { c.idlePollS = v }
+        if let v = j["away_after_idle_s"]?.dbl, v == 0 || v >= 60 { c.awayAfterIdleS = v }
         if let v = j["title_throttle_s"]?.dbl, v >= 0.5 { c.titleThrottleS = v }
         if let v = j["glance_s"]?.dbl, v >= 0 { c.glanceS = v }
         if let v = j["ax"]?.bool { c.ax = v }
@@ -69,7 +76,8 @@ public struct Config {
     }
 
     public var json: J {
-        .o([("idle_threshold_s", .d(idleThresholdS)), ("idle_poll_s", .d(idlePollS)), ("title_throttle_s", .d(titleThrottleS)),
+        .o([("idle_threshold_s", .d(idleThresholdS)), ("idle_poll_s", .d(idlePollS)),
+            ("away_after_idle_s", .d(effectiveAwayAfterIdleS)), ("title_throttle_s", .d(titleThrottleS)),
             ("glance_s", .d(glanceS)), ("ax", .b(ax)), ("browser_applescript", .b(browserAppleScript)),
             ("input_counts", .b(inputCounts)), ("content", .b(content)),
             ("content_exclude_bundles", .a(contentExcludeBundles.map { .s($0) })),

@@ -43,7 +43,10 @@ public final class Daemon {
 
     public var locked = false, asleep = false, displayAsleep = false
     public var paused = false, pausedUntil: Int64?
-    public var away: Bool { locked || asleep || displayAsleep || paused }
+    public var idleAway = false
+    var idleAwaySinceMs: Int64 = 0
+    var systemAway: Bool { locked || asleep || displayAsleep || paused }
+    public var away: Bool { systemAway || idleAway }
 
     var idle = false
     var idleSinceMs: Int64 = 0
@@ -195,6 +198,9 @@ public final class Daemon {
         let ws = NSWorkspace.shared.notificationCenter
         ws.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { [unowned self] n in
             if self.cfg.inputCounts && (!self.inputOK || CGPreflightListenEventAccess() != self.inputListenAccess) { self.recheckPermission() }
+            if self.idleAway && !self.systemAway && self.secondsSinceInput() < self.cfg.idleThresholdS {
+                self.exitIdleAway(reason: "input")
+            }
             guard let app = n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
             if !self.away { self.announce(app, reason: "activate") }
         }
@@ -259,7 +265,7 @@ public final class Daemon {
                 if axChanged || listenChanged || tap == nil {
                     stopTap()
                     startTap()
-                    if let tap, away { CGEvent.tapEnable(tap: tap, enable: false) }
+                    if let tap, systemAway { CGEvent.tapEnable(tap: tap, enable: false) }
                 }
             } else {
                 stopTap()
@@ -278,7 +284,7 @@ public final class Daemon {
         let wasAway = away
         if !wasAway { flushMinute(); endIdle(reason: "away") }
         change()
-        if away {
+        if systemAway {
             idleTimer?.cancel(); idleTimer = nil
             if let tap { CGEvent.tapEnable(tap: tap, enable: false) }
             // Drop the AX observer (and its content subscriptions) so coming back re-attaches even to the same app.
@@ -289,11 +295,35 @@ public final class Daemon {
     func comeBack(_ change: () -> Void) {
         let wasAway = away
         change()
+        if !systemAway && idleAway {
+            idleAway = false
+            emit("presence.idle_return", [("reason", .s("presence"))])
+        }
         if wasAway && !away {
             if let tap { CGEvent.tapEnable(tap: tap, enable: true) }
             pbCount = NSPasteboard.general.changeCount
             announceFront(reason: "resume")
             scheduleIdle()
+            writeState()
+        }
+    }
+
+    func enterIdleAway(thresholdS: Double) {
+        guard !idleAway, !systemAway else { return }
+        flushMinute()
+        endIdle(reason: "away")
+        idleAway = true
+        idleAwaySinceMs = now()
+        emit("presence.idle_away", [("threshold_s", .d(thresholdS))])
+        dropObserver()
+        writeState()
+    }
+
+    func exitIdleAway(reason: String) {
+        guard idleAway else { return }
+        comeBack {
+            idleAway = false
+            emit("presence.idle_return", [("reason", .s(reason))])
         }
     }
 
@@ -336,14 +366,26 @@ public final class Daemon {
     }
 
     func checkIdle() {
-        guard !away else { return }
+        guard !systemAway else { return }
         let secs = secondsSinceInput()
         let lastInput = now() - Int64(secs * 1000)
+        if idleAway {
+            if lastInput > idleAwaySinceMs + 500 || secs < cfg.idleThresholdS {
+                exitIdleAway(reason: "input")
+            }
+            return
+        }
+        let awayThresh = cfg.effectiveAwayAfterIdleS
         if !idle, secs >= cfg.idleThresholdS {
             idle = true; idleSinceMs = lastInput
             emit("presence.idle_start", [("threshold_s", .d(cfg.idleThresholdS)), ("detected", .s(Zone.iso(now())))], ts: lastInput)
+            if awayThresh > 0, secs >= awayThresh {
+                enterIdleAway(thresholdS: awayThresh)
+            }
         } else if idle, lastInput > idleSinceMs + 500 {
             endIdle(reason: "input", at: lastInput)
+        } else if idle, awayThresh > 0, secs >= awayThresh {
+            enterIdleAway(thresholdS: awayThresh)
         }
     }
 
@@ -356,11 +398,12 @@ public final class Daemon {
 
     func scheduleIdle() {
         idleTimer?.cancel(); idleTimer = nil
-        guard !away else { return }
+        guard !systemAway else { return }
         checkIdle()
-        let delay = idle ? cfg.idlePollS : max(1, cfg.idleThresholdS - secondsSinceInput() + 0.25)
+        guard !systemAway else { return }
+        let delay = (idle || idleAway) ? cfg.idlePollS : max(1, cfg.idleThresholdS - secondsSinceInput() + 0.25)
         let t = DispatchSource.makeTimerSource(queue: .main)
-        t.schedule(deadline: .now() + delay, leeway: .milliseconds(idle ? 1000 : 2000))
+        t.schedule(deadline: .now() + delay, leeway: .milliseconds((idle || idleAway) ? 1000 : 2000))
         t.setEventHandler { [unowned self] in self.scheduleIdle() }
         t.resume()
         idleTimer = t
@@ -376,6 +419,7 @@ public final class Daemon {
     func announce(_ app: NSRunningApplication, reason: String) {
         guard !away else { return }
         checkIdle()
+        guard !away else { return }
         observe(app.processIdentifier)
         let c = readCtx(app.processIdentifier, app: app.localizedName, bundle: app.bundleIdentifier)
         lastFocus = c
@@ -544,6 +588,7 @@ public final class Daemon {
         let c = readCtx(observedPid, app: prev.app, bundle: prev.bundle)
         guard c != prev else { if type == "focus.title" && touchContent { content.changed() }; return }
         checkIdle()
+        guard !away else { return }
         lastFocus = c
         emit(c.win != prev.win ? "focus.window" : type, c.fields)
         if c.key != prev.key { content.focusChanged() } else { content.changed() }
@@ -576,9 +621,10 @@ public final class Daemon {
 
     func onInput(_ type: CGEventType, _ e: CGEvent) {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-            if let tap, !away { CGEvent.tapEnable(tap: tap, enable: true) }
+            if let tap, !systemAway { CGEvent.tapEnable(tap: tap, enable: true) }
             return
         }
+        if idleAway && !systemAway { exitIdleAway(reason: "input") }
         guard !away else { return }
         var c = InputCounts()
         switch type {
