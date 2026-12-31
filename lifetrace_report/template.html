@@ -1,0 +1,123 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>LifeTrace · 本地活动详览</title>
+  <style>__LIFETRACE_STYLE__</style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <div class="brand-mark">LT</div>
+        <span class="brand-title">LifeTrace</span>
+        <button id="status-pill" class="status-pill" title="查看录制器健康度与权限状态"></button>
+      </div>
+      <nav id="day-nav" class="day-nav" aria-label="选择日期"></nav>
+      <div class="topbar-actions">
+        <div class="search-box">
+          <span class="search-icon">⌕</span>
+          <input id="global-search" type="search" placeholder="搜索应用、标题、快照、提交…" autocomplete="off" />
+          <span class="search-kbd">/</span>
+        </div>
+        <button id="live-refresh" class="icon-btn" style="display:none" title="刷新实时本地数据">刷新</button>
+        <button id="theme-toggle" class="icon-btn" title="切换浅色/深色主题">深色</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    <section class="day-header">
+      <h1 id="day-title" class="day-title">活动详览</h1>
+      <span id="day-subtitle" class="day-subtitle"></span>
+    </section>
+
+    <section id="kpi-grid" class="kpi-grid" aria-label="核心指标"></section>
+
+    <section class="card">
+      <div class="card-head">
+        <div>
+          <h2 class="card-title">24 小时时间轴与节律</h2>
+          <div class="card-meta">点击色带片段或下方列表即可查看逐分钟输入节拍、窗口标题演变与屏幕快照</div>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap">
+          <div class="segmented" role="group" aria-label="指标切换">
+            <button class="active" data-hourly-mode="active">活跃分钟</button>
+            <button data-hourly-mode="keys">击键热力</button>
+          </div>
+          <div class="segmented" role="group" aria-label="视图切换">
+            <button class="active" data-hourly-view="chart">图表</button>
+            <button data-hourly-view="table">数据表</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="ribbon-wrap">
+        <div class="ribbon-label-row">
+          <div id="ribbon-legend" class="ribbon-legend"></div>
+        </div>
+        <div id="day-ribbon"></div>
+      </div>
+
+      <div id="hourly-chart"></div>
+    </section>
+
+    <section class="grid-2">
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2 class="card-title">应用时长分布</h2>
+            <div class="card-meta">点击任意应用可筛选下方明细</div>
+          </div>
+          <button id="app-filter-clear" class="icon-btn" style="display:none"></button>
+        </div>
+        <div id="apps-list" class="bar-list"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2 class="card-title">维度拆解</h2>
+          <div class="segmented" role="group" aria-label="维度切换">
+            <button class="active" data-right-tab="domains">域名</button>
+            <button data-right-tab="windows">窗口</button>
+            <button data-right-tab="trend">近 7 日</button>
+          </div>
+        </div>
+        <div id="right-breakdown" class="bar-list"></div>
+      </div>
+    </section>
+
+    <section id="explorer-card" class="card">
+      <div class="tabs-bar">
+        <div class="tab-list" role="tablist">
+          <button class="tab-btn active" data-tab="timeline" role="tab">时间线 <span id="cnt-timeline" class="tab-count">0</span></button>
+          <button class="tab-btn" data-tab="snapshots" role="tab">屏幕快照 <span id="cnt-snapshots" class="tab-count">0</span></button>
+          <button class="tab-btn" data-tab="sources" role="tab">多源记录 <span id="cnt-sources" class="tab-count">0</span></button>
+          <button class="tab-btn" data-tab="system" role="tab">录制器状态</button>
+        </div>
+      </div>
+      <div id="explorer-filters" class="filter-row"></div>
+      <div id="explorer-body"></div>
+    </section>
+  </main>
+
+  <div id="drawer-backdrop" class="drawer-backdrop"></div>
+  <aside id="drawer" class="drawer" aria-label="数据详情">
+    <div class="drawer-head">
+      <div>
+        <h3 id="drawer-title" class="drawer-title">详情</h3>
+        <div id="drawer-sub" class="drawer-sub"></div>
+      </div>
+      <button id="drawer-close" class="icon-btn" aria-label="关闭">关闭</button>
+    </div>
+    <div id="drawer-body" class="drawer-body"></div>
+  </aside>
+
+  <div id="chart-tooltip" class="chart-tooltip" role="tooltip"></div>
+
+  <script id="lifetrace-data" type="application/json">__LIFETRACE_DATA_JSON__</script>
+  <script>__LIFETRACE_CHARTS_JS__</script>
+  <script>__LIFETRACE_APP_JS__</script>
+</body>
+</html>
