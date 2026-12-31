@@ -45,6 +45,8 @@ _MEDIA_PRUNE = frozenset({
     'matting', 'adjust_video', 'timelines', 'audio', 'video', 'TextTemplate',
 })
 
+_CLAUDE_PRUNE = frozenset({'tool-results', 'memory'})
+
 
 def history_paths(home, cache=None):
     support = home / 'Library/Application Support'
@@ -175,7 +177,17 @@ def _session_line(stream, source):
 
 def sessions(ctx, state, source):
     root = ctx.home / ('.claude/projects' if source == 'claude' else '.codex/sessions')
-    files = sorted(root.rglob('*.jsonl')) if root.exists() else []
+    if root.exists():
+        discovery = state.setdefault('_discovery', {})
+        visited = set()
+        prune = _CLAUDE_PRUNE if source == 'claude' else ()
+        files = sorted(tree_files(root, discovery, lambda n: n.endswith('.jsonl'),
+                                  prune=prune, visited=visited))
+        for stale in list(discovery):
+            if stale not in visited:
+                del discovery[stale]
+    else:
+        files = []
     ctx.details['files'] = len(files)
     if not files:
         ctx.details['availability'] = 'missing'
@@ -430,33 +442,47 @@ def git_exclude_roots(home, config=None):
     return paths, inodes
 
 
-def _is_excluded(path, excluded):
+def _is_excluded(path, excluded, *, resolve_cache=None, inode_cache=None):
     ex_paths, ex_inodes = excluded
     if not ex_paths and not ex_inodes:
         return False
-    try:
-        resolved = path.resolve()
-    except OSError:
-        resolved = path
+    pstr = str(path)
+    if resolve_cache is not None and pstr in resolve_cache:
+        resolved = resolve_cache[pstr]
+    else:
+        try:
+            resolved = path.resolve()
+        except OSError:
+            resolved = path
+        if resolve_cache is not None:
+            resolve_cache[pstr] = resolved
     if any(resolved == ex or ex in resolved.parents for ex in ex_paths):
         return True
     if ex_inodes:
         for anc in (resolved, *resolved.parents):
-            try:
-                st = anc.stat()
-                if (st.st_dev, st.st_ino) in ex_inodes:
-                    return True
-            except OSError:
-                continue
+            astr = str(anc)
+            if inode_cache is not None and astr in inode_cache:
+                key = inode_cache[astr]
+            else:
+                try:
+                    st = anc.stat()
+                    key = (st.st_dev, st.st_ino)
+                except OSError:
+                    key = None
+                if inode_cache is not None:
+                    inode_cache[astr] = key
+            if key is not None and key in ex_inodes:
+                return True
     return False
 
 
 def repositories(home, config=None):
     result = {}
     excluded = git_exclude_roots(home, config)
+    rcache, icache = {}, {}
     candidates, seen = [], set()
     for root in git_roots(home, config):
-        if _is_excluded(root, excluded):
+        if _is_excluded(root, excluded, resolve_cache=rcache, inode_cache=icache):
             continue
         try:
             st = root.stat()
@@ -466,13 +492,15 @@ def repositories(home, config=None):
         if root.is_dir() and (st.st_dev, st.st_ino) not in seen:
             seen.add((st.st_dev, st.st_ino))
             candidates.append(root)  # A root may itself be a repository.
-            candidates.extend(p for p in root.iterdir() if not _is_excluded(p, excluded))
+            candidates.extend(p for p in root.iterdir()
+                              if not _is_excluded(p, excluded, resolve_cache=rcache, inode_cache=icache))
     # Also include a container's immediate repo children (e.g. workspace groups).
     for parent in list(candidates):
-        if parent.is_dir() and not (parent / '.git').exists() and not _is_excluded(parent, excluded):
-            candidates.extend(p for p in parent.iterdir() if p.is_dir() and not _is_excluded(p, excluded))
+        if parent.is_dir() and not (parent / '.git').exists() and not _is_excluded(parent, excluded, resolve_cache=rcache, inode_cache=icache):
+            candidates.extend(p for p in parent.iterdir()
+                              if p.is_dir() and not _is_excluded(p, excluded, resolve_cache=rcache, inode_cache=icache))
     for repo in sorted(candidates):
-        if _is_excluded(repo, excluded):
+        if _is_excluded(repo, excluded, resolve_cache=rcache, inode_cache=icache):
             continue
         dot = repo / '.git'
         if dot.is_dir():
@@ -486,11 +514,19 @@ def repositories(home, config=None):
         # Report the main repo path even when its worktree was discovered first,
         # and re-check exclusions on the resolved main repo and commondir.
         main = common.parent if common.name == '.git' else repo
-        if _is_excluded(main, excluded) or _is_excluded(common, excluded):
+        if _is_excluded(main, excluded, resolve_cache=rcache, inode_cache=icache) or _is_excluded(common, excluded, resolve_cache=rcache, inode_cache=icache):
             continue
         st = common.stat()
         result.setdefault((st.st_dev, st.st_ino), main)
     return sorted(set(result.values()))
+
+
+def _stat_tuple(path_str):
+    try:
+        st = os.stat(path_str)
+        return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+    except OSError:
+        return None
 
 
 def git_stamp(repo):
@@ -499,15 +535,35 @@ def git_stamp(repo):
         dot = (repo / dot.read_text().strip().removeprefix('gitdir: ')).resolve()
     commonfile = dot / 'commondir'
     common = (dot / commonfile.read_text().strip()).resolve() if commonfile.exists() else dot
-    paths = [dot / 'HEAD', dot / 'logs/HEAD', common / 'packed-refs', common / 'config',
-             common / 'shallow', common / 'info/grafts']
+    dot_s, common_s = str(dot), str(common)
+    entries = {}
+    for p in (
+        f'{dot_s}/HEAD', f'{dot_s}/logs/HEAD', f'{common_s}/packed-refs',
+        f'{common_s}/config', f'{common_s}/shallow', f'{common_s}/info/grafts',
+    ):
+        entries[p] = _stat_tuple(p)
     # Any ref can introduce reachable commits, including nested/custom namespaces.
-    for root in (common / 'refs', dot / 'refs', common / 'reftable'):
-        if root.exists():
-            for parent, dirs, files in os.walk(root):
-                paths.append(Path(parent))
-                paths.extend(Path(parent) / n for n in files)
-    return digest([(str(p), file_stamp(p)) for p in sorted(set(paths))])
+    roots = [f'{common_s}/refs', f'{common_s}/reftable']
+    if dot_s != common_s:
+        roots.append(f'{dot_s}/refs')
+    stack = [r for r in roots if os.path.isdir(r)]
+    while stack:
+        cur = stack.pop()
+        entries[cur] = _stat_tuple(cur)
+        try:
+            with os.scandir(cur) as it:
+                for e in it:
+                    if e.is_dir(follow_symlinks=False):
+                        stack.append(e.path)
+                    else:
+                        try:
+                            st = e.stat()
+                            entries[e.path] = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+                        except OSError:
+                            entries[e.path] = None
+        except OSError:
+            pass
+    return digest(sorted(entries.items()))
 
 
 def git(ctx, state):

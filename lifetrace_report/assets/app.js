@@ -24,12 +24,21 @@
     return DATA.days[state.day] || Object.values(DATA.days)[0];
   }
 
+  function segSnapshots(seg, dayData) {
+    if (!seg) return [];
+    if (Array.isArray(seg.snap_ids)) {
+      const all = dayData.snapshots || [];
+      return seg.snap_ids.map((i) => all[i]).filter(Boolean);
+    }
+    return seg.snapshots || [];
+  }
+
   function isAutoRecord(rec, summary) {
     const text = (rec && (rec.text || rec.summary)) || summary || "";
     if (rec && rec.subagent) return true;
     if (rec && rec.type === "source.claude.session") return true;
     if (rec && rec.type === "source.codex.session") return true;
-    if (text.startsWith("<scheduled-task") || text.startsWith("<side-sessions-event")) return true;
+    if (text.startsWith("<scheduled-task") || text.startsWith("<side-sessions-event") || text.startsWith("# AGENTS.md instructions")) return true;
     return false;
   }
 
@@ -323,7 +332,7 @@
               const s = segs[sid];
               if (!s) return "";
               return (s.titles || []).map((t) => `${t.title} ${t.url}`).join(" ") +
-                " " + (s.snapshots || []).map((sn) => sn.text).join(" ");
+                " " + segSnapshots(s, dayData).map((sn) => sn.text).join(" ");
             })
             .join(" ");
           return matchesQuery(`${it.app} ${it.title} ${it.bundle} ${segTexts}`);
@@ -409,7 +418,7 @@
           .map((it, idx) => {
             if (it.kind === "focus") {
               const tRange = `${(it.start || "").slice(11, 16)}–${(it.end || "").slice(11, 16)}`;
-              const snapCnt = (it.segs || []).reduce((acc, sid) => acc + ((segs[sid] && segs[sid].snapshots.length) || 0), 0);
+              const snapCnt = (it.segs || []).reduce((acc, sid) => acc + segSnapshots(segs[sid], dayData).length, 0);
               const keysCnt = (it.segs || []).reduce((acc, sid) => acc + ((segs[sid] && segs[sid].totals.keys) || 0), 0);
               const badges = [];
               if (snapCnt) badges.push(`${snapCnt} 快照`);
@@ -621,7 +630,7 @@
     const segList = (item.segs || []).map((id) => segs[id]).filter(Boolean);
     const mergedMinutes = segList.flatMap((s) => s.minutes || []);
     const mergedTitles = segList.flatMap((s) => s.titles || []);
-    const mergedSnaps = segList.flatMap((s) => s.snapshots || []);
+    const mergedSnaps = segList.flatMap((s) => segSnapshots(s, dayData));
     const tot = segList.reduce(
       (acc, s) => {
         const t = s.totals || {};

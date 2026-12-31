@@ -160,10 +160,26 @@ def _redact_url_values(text):
     return ''.join(parts)
 
 
+def _is_posix_path_token(token):
+    """Distinguish ordinary POSIX filesystem paths (e.g. /Users/.../cn-k12-textbooks)
+    from standalone slash-bearing base64 credentials."""
+    if not token.startswith('/') or '+' in token or '=' in token:
+        return False
+    segs = [s for s in token.split('/') if s]
+    if len(segs) < 3 or not segs[0].isalpha():
+        return False
+    for s in segs:
+        if len(s) >= 32:
+            return False
+        if len(s) >= 16 and any(c.isdigit() for c in s) and any(c.islower() for c in s) and any(c.isupper() for c in s):
+            return False
+    return True
+
+
 def _redact_tokens(text):
-    for pattern in _REDACT[3:]:
+    for pattern in _REDACT[3:-1]:
         text = pattern.sub('[REDACTED]', text)
-    return text
+    return _REDACT[-1].sub(lambda m: m.group(0) if _is_posix_path_token(m.group(0)) else '[REDACTED]', text)
 
 
 def redact(text):

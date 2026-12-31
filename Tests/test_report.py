@@ -92,7 +92,8 @@ class TestLifetraceReport(unittest.TestCase):
             self.assertEqual(details["input_totals"]["keys"], 120)
             self.assertEqual(details["hourly_inputs"][10]["keys"], 120)
             self.assertEqual(len(details["snapshots"]), 1)
-            self.assertEqual(details["segments"]["seg001"]["snapshots"][0]["repeats"], 1)
+            self.assertEqual(details["segments"]["seg001"]["snap_ids"], [0])
+            self.assertEqual(details["snapshots"][0]["repeats"], 1)
 
             sources = collect_day_source_records(root, "2026-01-15")
             self.assertEqual(sources["counts"], {"git": 1})

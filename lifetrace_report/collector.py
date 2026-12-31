@@ -7,6 +7,7 @@ focus.title) and full external source records.
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import datetime as dt
 import json
 import os
@@ -26,8 +27,10 @@ DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 # Generous limits so full details remain readable without letting a single huge blob bloat HTML.
 MAX_SNAPSHOT_CHARS = 2400
 MAX_SOURCE_TEXT_CHARS = 4000
+MAX_AUTO_SOURCE_TEXT_CHARS = 360
 MAX_SNAPSHOTS_PER_SEG = 30
 MAX_TOTAL_SNAPSHOTS_PER_DAY = 300
+_SKIP_SOURCE_KEYS = frozenset({"v", "project_dir", "summary_revision", "transition", "from_visit_url"})
 
 
 def find_binary() -> str:
@@ -159,7 +162,7 @@ def collect_day_event_details(data_dir: Path, day: str) -> dict[str, Any]:
                     "pastes": 0,
                 },
                 "titles": [],
-                "snapshots": [],
+                "snap_ids": [],
             }
             segments[seg_id] = slot
         return slot
@@ -233,9 +236,10 @@ def collect_day_event_details(data_dir: Path, day: str) -> dict[str, Any]:
             text_raw = ev.get("text")
             if is_repeat and not text_raw:
                 # Fold consecutive repeats onto the prior snapshot in the same segment.
-                if seg_id and seg_id in segments and segments[seg_id]["snapshots"]:
-                    prev_snap = segments[seg_id]["snapshots"][-1]
-                    prev_snap["repeats"] = prev_snap.get("repeats", 0) + 1
+                if seg_id and seg_id in segments and segments[seg_id]["snap_ids"]:
+                    prev_idx = segments[seg_id]["snap_ids"][-1]
+                    if 0 <= prev_idx < len(all_snapshots):
+                        all_snapshots[prev_idx]["repeats"] = all_snapshots[prev_idx].get("repeats", 0) + 1
                 continue
 
             text_clean, was_cut = _truncate(str(text_raw or "").strip(), MAX_SNAPSHOT_CHARS)
@@ -253,12 +257,13 @@ def collect_day_event_details(data_dir: Path, day: str) -> dict[str, Any]:
                 "text": text_clean,
                 "repeats": 0,
             }
-            if seg_id:
-                slot = ensure_seg(seg_id)
-                if len(slot["snapshots"]) < MAX_SNAPSHOTS_PER_SEG:
-                    slot["snapshots"].append(snap_obj)
             if len(all_snapshots) < MAX_TOTAL_SNAPSHOTS_PER_DAY:
+                snap_idx = len(all_snapshots)
                 all_snapshots.append(snap_obj)
+                if seg_id:
+                    slot = ensure_seg(seg_id)
+                    if len(slot["snap_ids"]) < MAX_SNAPSHOTS_PER_SEG:
+                        slot["snap_ids"].append(snap_idx)
 
     return {
         "raw_event_count": raw_event_count,
@@ -289,12 +294,24 @@ def collect_day_source_records(data_dir: Path, day: str) -> dict[str, Any]:
         for rec in _iter_jsonl(day_file):
             count += 1
             rec_id = str(rec.get("id") or f"{src_name}-{count}")
+            rec_type = rec.get("type") or ""
+            raw_text = rec.get("text") if isinstance(rec.get("text"), str) else ""
+            is_auto = (
+                bool(rec.get("subagent"))
+                or rec_type in ("source.claude.session", "source.codex.session")
+                or raw_text.startswith("<scheduled-task")
+                or raw_text.startswith("<side-sessions-event")
+                or raw_text.startswith("# AGENTS.md instructions")
+            )
+            text_limit = MAX_AUTO_SOURCE_TEXT_CHARS if is_auto else MAX_SOURCE_TEXT_CHARS
             cleaned: dict[str, Any] = {}
             for k, v in rec.items():
-                if k == "v":
+                if k in _SKIP_SOURCE_KEYS:
+                    continue
+                if k == "tool_calls" and is_auto:
                     continue
                 if isinstance(v, str) and k in ("text", "body", "content", "command", "snippet"):
-                    clipped, cut = _truncate(v, MAX_SOURCE_TEXT_CHARS)
+                    clipped, cut = _truncate(v, text_limit)
                     cleaned[k] = clipped
                     if cut:
                         cleaned[f"{k}_clipped"] = True
@@ -318,17 +335,32 @@ def _collect_single_day(
     event_details = collect_day_event_details(data_dir, day)
     source_details = collect_day_source_records(data_dir, day)
 
-    # Compact redundant fields in timeline items if needed while preserving full fidelity.
+    # Deduplicate timeline source summaries against source_records to keep offline HTML lean.
+    src_by_id = source_details["by_id"]
+    compact_items = []
+    for item in (timeline.get("items") or []):
+        if item.get("kind") == "source" and item.get("id") in src_by_id and "summary" in item:
+            trimmed = dict(item)
+            trimmed.pop("summary", None)
+            compact_items.append(trimmed)
+        else:
+            compact_items.append(item)
+    timeline_compact = {
+        "day": timeline.get("day", day),
+        "items": compact_items,
+    }
+    stats_compact = {k: v for k, v in stats.items() if k not in ("v", "query")}
+
     return {
         "day": day,
-        "stats": stats,
-        "timeline": timeline,
+        "stats": stats_compact,
+        "timeline": timeline_compact,
         "input_totals": event_details["input_totals"],
         "hourly_inputs": event_details["hourly_inputs"],
         "raw_event_count": event_details["raw_event_count"],
         "segments": event_details["segments"],
         "snapshots": event_details["snapshots"],
-        "source_records": source_details["by_id"],
+        "source_records": src_by_id,
         "source_counts": source_details["counts"],
     }
 
@@ -363,8 +395,12 @@ def build_dataset(
 
     days_payload: dict[str, dict[str, Any]] = {}
     day_summaries: list[dict[str, Any]] = []
-    for d in selected_days:
-        bundle = _collect_single_day(d, root, binary_path=binary_path)
+    if len(selected_days) > 1:
+        with ThreadPoolExecutor(max_workers=min(4, len(selected_days))) as pool:
+            bundles = list(pool.map(lambda d: _collect_single_day(d, root, binary_path=binary_path), selected_days))
+    else:
+        bundles = [_collect_single_day(d, root, binary_path=binary_path) for d in selected_days]
+    for d, bundle in zip(selected_days, bundles):
         days_payload[d] = bundle
         totals = (bundle.get("stats") or {}).get("totals") or {}
         src_total = sum(bundle["source_counts"].values())

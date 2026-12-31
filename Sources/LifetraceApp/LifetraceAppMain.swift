@@ -2,7 +2,7 @@ import AppKit
 import SwiftUI
 
 @MainActor
-final class AppController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
+final class AppController: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDelegate {
     let state = AppState()
     private var statusItem: NSStatusItem?
     private let popover = NSPopover()
@@ -111,6 +111,20 @@ final class AppController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         onboardingWindow = win
     }
 
+    func popoverWillShow(_ notification: Notification) {
+        state.startDashboardRefresh()
+    }
+
+    func popoverDidClose(_ notification: Notification) {
+        state.stopDashboardRefresh()
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        if let win = notification.object as? NSWindow, win == previewWindow {
+            state.stopDashboardRefresh()
+        }
+    }
+
     private func showPreviewDashboardWindow() {
         let host = NSHostingController(
             rootView: DashboardView(
@@ -123,10 +137,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         win.title = "Lifetrace"
         win.styleMask = [.titled, .closable]
         win.isReleasedWhenClosed = false
+        win.delegate = self
         win.center()
         win.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
         previewWindow = win
+        state.startDashboardRefresh()
     }
 }
 

@@ -111,6 +111,17 @@ class Fixtures(unittest.TestCase):
                       '/' + blob, blob + '/AbCd1234'):
             self.assertEqual(core.redact(token), '[REDACTED]')
             self.assertEqual(core.redact('blob: "' + token + '"'), 'blob: "[REDACTED]"')
+        for fs_path in (
+            '/Users/alice/workspace/side/cn-k12-textbooks',
+            '/Users/alice/workspace/study/e2b-sandbox-trial',
+            '/Users/alice/workspace/study/experiments/2026-10-13-light-post-duel',
+        ):
+            with self.subTest(fs_path=fs_path):
+                self.assertEqual(core.redact(fs_path), fs_path)
+        self.assertEqual(
+            core.redact('/Users/alice/workspace/sk-proj-secret123456'),
+            '/Users/alice/workspace/[REDACTED]',
+        )
         path = '/cache/' + 'a' * 32 + '/preview.jpg'
         self.assertEqual(core.redact_media_path(core.VerifiedMediaPath(path)), path)
         self.assertEqual(core.redact_media_path('/cache/' + blob + '/preview.jpg'),

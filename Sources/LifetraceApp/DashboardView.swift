@@ -19,8 +19,6 @@ struct DashboardView: View {
         }
         .padding(16)
         .frame(width: 332)
-        .onAppear { state.startDashboardRefresh() }
-        .onDisappear { state.stopDashboardRefresh() }
     }
 
     private var header: some View {
@@ -145,6 +143,14 @@ struct DashboardView: View {
             .buttonStyle(.plain)
             .font(.system(size: 11, weight: state.needsPermissions ? .semibold : .regular))
             .foregroundStyle(state.needsPermissions ? Color.orange : Color.secondary)
+
+            Button(action: { state.openHtmlReport() }) {
+                Text(state.generatingReport ? "生成中…" : "活动详览")
+            }
+            .buttonStyle(.plain)
+            .disabled(state.generatingReport)
+            .font(.system(size: 11, weight: .medium))
+            .foregroundStyle(Color.accentColor)
 
             Button(action: { state.syncSourcesNow() }) {
                 Text(state.syncingSources ? "同步中…" : "同步多源")

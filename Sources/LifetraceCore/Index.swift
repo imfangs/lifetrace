@@ -61,6 +61,7 @@ public final class Index {
                 CREATE TABLE events(file TEXT, line INTEGER, ts_ms INTEGER, day TEXT, type TEXT, seg TEXT, json TEXT, PRIMARY KEY(file, line));
                 CREATE INDEX events_ts ON events(ts_ms);
                 CREATE INDEX events_seg ON events(seg);
+                CREATE INDEX events_day ON events(day);
                 CREATE TABLE segments(seg TEXT, part INTEGER, start_ms INTEGER, end_ms INTEGER, day TEXT, app TEXT, bundle TEXT,
                   title TEXT, doc TEXT, url TEXT, host TEXT, dur_s REAL, active_s REAL, idle_s REAL, glance INTEGER, reason TEXT,
                   json TEXT, file TEXT, PRIMARY KEY(seg, part));
@@ -70,6 +71,7 @@ public final class Index {
                 CREATE TABLE sources(source TEXT, id TEXT, ts_ms INTEGER, day TEXT, type TEXT, json TEXT, file TEXT, PRIMARY KEY(source, id));
                 CREATE INDEX sources_ts ON sources(ts_ms);
                 CREATE INDEX sources_file ON sources(file);
+                CREATE INDEX sources_day ON sources(day);
                 CREATE VIRTUAL TABLE fts USING fts5(text, kind UNINDEXED, ts_ms UNINDEXED, source UNINDEXED, app UNINDEXED,
                   ref UNINDEXED, file UNINDEXED, tokenize='trigram');
                 INSERT OR REPLACE INTO meta VALUES('layout', '\(Index.layout)');
@@ -82,6 +84,8 @@ public final class Index {
                 _ = exec("COMMIT")
             }
         }
+        // Idempotent covering indexes for fast day-level overview counts on existing DBs.
+        _ = exec("CREATE INDEX IF NOT EXISTS events_day ON events(day); CREATE INDEX IF NOT EXISTS sources_day ON sources(day);")
     }
 
     deinit { sqlite3_close(db) }
@@ -421,14 +425,23 @@ public final class Index {
     }
 
     /// Fast aggregate counts for menu-bar status cards (events + external sources + recorded days).
+    /// Uses covering `events_day` / `sources_day` indexes to avoid full-table JSON payload scans.
     public func overview(today: String = Zone.today()) -> Overview {
-        let totalEvents = scalarInt("SELECT COUNT(*) FROM events")
-        let todayEvents = scalarInt("SELECT COUNT(*) FROM events WHERE day = ?", [today])
-        let totalSources = scalarInt("SELECT COUNT(*) FROM sources")
-        let todaySources = scalarInt("SELECT COUNT(*) FROM sources WHERE day = ?", [today])
-        let recordedDays = Int(scalarInt("SELECT COUNT(DISTINCT day) FROM (SELECT day FROM events UNION SELECT day FROM sources)"))
-        let firstDay = scalarText("SELECT MIN(day) FROM (SELECT day FROM events UNION SELECT day FROM sources)")
-        return Overview(recordedDays: recordedDays, firstDay: firstDay,
+        let totalEvents = scalarInt("SELECT COUNT(day) FROM events")
+        let todayEvents = scalarInt("SELECT COUNT(day) FROM events WHERE day = ?", [today])
+        let totalSources = scalarInt("SELECT COUNT(day) FROM sources")
+        let todaySources = scalarInt("SELECT COUNT(day) FROM sources WHERE day = ?", [today])
+        var days = Set<String>()
+        for sql in ["SELECT DISTINCT day FROM events WHERE day IS NOT NULL",
+                    "SELECT DISTINCT day FROM sources WHERE day IS NOT NULL"] {
+            if let st = prepare(sql) {
+                while sqlite3_step(st) == SQLITE_ROW {
+                    if let d = text(st, 0), !d.isEmpty { days.insert(d) }
+                }
+                sqlite3_finalize(st)
+            }
+        }
+        return Overview(recordedDays: days.count, firstDay: days.min(),
                         totalEvents: totalEvents, todayEvents: todayEvents,
                         totalSources: totalSources, todaySources: todaySources)
     }

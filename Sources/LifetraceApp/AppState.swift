@@ -34,6 +34,7 @@ final class AppState: ObservableObject {
     @Published var inputListenAccess = false
     @Published var conflictMessage: String? = nil
     @Published var syncingSources = false
+    @Published var generatingReport = false
     @Published var lastSyncSummary: String? = nil
     @Published var stats = DashboardSnapshot()
 
@@ -44,6 +45,9 @@ final class AppState: ObservableObject {
     private var refreshTimer: Timer?
     private var permTimer: Timer?
     private let statsQueue = DispatchQueue(label: "dev.lifetrace.app.stats", qos: .utility)
+    private var statsInFlight = false
+    private var lastStorageScan: Date = .distantPast
+    private var cachedStorageBytes: Int64 = 0
 
     init() {
         paths = Paths()
@@ -92,9 +96,9 @@ final class AppState: ObservableObject {
     }
 
     func startDashboardRefresh() {
-        refreshStats()
+        refreshStats(forceStorage: true)
         refreshTimer?.invalidate()
-        refreshTimer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
+        refreshTimer = Timer.scheduledTimer(withTimeInterval: 5.0, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 self?.daemon.recheckPermission()
                 self?.syncFromDaemon()
@@ -214,15 +218,60 @@ final class AppState: ObservableObject {
         NSApp.terminate(nil)
     }
 
-    func refreshStats() {
+    func openHtmlReport() {
+        guard !generatingReport else { return }
+        generatingReport = true
+        lastSyncSummary = "正在生成活动详览…"
+        let repoDir = (NSHomeDirectory() as NSString).appendingPathComponent(".local/lib/lifetrace")
+        let wrapper = (NSHomeDirectory() as NSString).appendingPathComponent(".local/bin/lifetrace-report")
+        statsQueue.async { [weak self] in
+            let p = Process()
+            if FileManager.default.isExecutableFile(atPath: wrapper) {
+                p.executableURL = URL(fileURLWithPath: wrapper)
+                p.arguments = ["--days", "7", "--open"]
+            } else {
+                p.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+                p.arguments = ["python3", "-m", "lifetrace_report", "--days", "7", "--open"]
+                p.currentDirectoryURL = URL(fileURLWithPath: repoDir)
+            }
+            var env = ProcessInfo.processInfo.environment
+            let extraPath = "\(NSHomeDirectory())/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+            env["PATH"] = extraPath + ":" + (env["PATH"] ?? "")
+            p.environment = env
+            p.standardOutput = FileHandle.nullDevice
+            p.standardError = FileHandle.nullDevice
+            var msg = "已在浏览器打开活动详览"
+            do {
+                try p.run()
+                p.waitUntilExit()
+                if p.terminationStatus != 0 {
+                    msg = "生成详览失败 (\(p.terminationStatus))"
+                }
+            } catch {
+                msg = "未找到报告生成器"
+            }
+            Task { @MainActor [weak self] in
+                self?.generatingReport = false
+                self?.lastSyncSummary = msg
+            }
+        }
+    }
+
+    func refreshStats(forceStorage: Bool = false) {
+        guard !statsInFlight else { return }
+        statsInFlight = true
         let p = paths
         let glance = cfg.glanceS
         let isRunning = running
         let myPid = getpid()
+        let nowDate = Date()
+        let needStorage = forceStorage || cachedStorageBytes == 0 || nowDate.timeIntervalSince(lastStorageScan) >= 30.0
+        let prevStorage = cachedStorageBytes
         statsQueue.async { [weak self] in
             let today = Zone.today()
             var snap = DashboardSnapshot()
-            snap.storageBytes = p.storageBytes()
+            let storage = needStorage ? p.storageBytes() : prevStorage
+            snap.storageBytes = storage
             if let ps = ProcStats.of(myPid) {
                 snap.memoryMB = ps.footprintMB
                 snap.cpuAvgPct = ps.avgCPUPercent
@@ -253,7 +302,13 @@ final class AppState: ObservableObject {
             }
             snap.lastUpdated = Date()
             Task { @MainActor [weak self] in
-                self?.stats = snap
+                guard let self else { return }
+                self.statsInFlight = false
+                if needStorage {
+                    self.cachedStorageBytes = storage
+                    self.lastStorageScan = nowDate
+                }
+                self.stats = snap
             }
         }
     }
